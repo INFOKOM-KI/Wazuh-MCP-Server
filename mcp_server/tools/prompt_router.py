@@ -137,7 +137,6 @@ _ID_EN_ALIASES: dict[str, str] = {
     "kunci": "key credential",
     "enkripsi": "encryption ransomware",
     "biner": "binary",
-    "jaringan": "network firewall",
     "fw": "firewall",
     "penuh": "full",
 }

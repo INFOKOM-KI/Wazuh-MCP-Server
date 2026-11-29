@@ -7,8 +7,11 @@ between parent-level and nested evaluation is observable without a cluster.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections import Counter
+
+import pytest
 
 os.environ.setdefault("WAZUH_INDEXER_URL", "https://indexer:9200")
 os.environ.setdefault("WAZUH_INDEXER_PASSWORD", "test-indexer-pass")
@@ -114,6 +117,33 @@ def test_depth_two_modified_properties_flattens_through_both_levels():
     assert _plain_values(DOCS, "data.ms-graph.resources.modifiedProperties.newValue") == []
 
 
+def _leaf(ftype: str = "keyword") -> dict:
+    return {"type": ftype}
+
+
+NESTED_MAPPING = {"wazuh-alerts-4.x-test": {"mappings": {"properties": {
+    "data": {"properties": {"ms-graph": {"properties": {
+        "incidentId": _leaf(),
+        "evidence": {"type": "nested", "properties": {
+            "_comment": _leaf()}},
+        "managedDevices": {"type": "nested", "properties": {
+            "id": _leaf(), "deviceName": _leaf()}},
+        "resources": {"type": "nested", "properties": {
+            "resourceId": _leaf(),
+            "modifiedProperties": {"type": "nested", "properties": {
+                "displayName": _leaf(), "newValue": _leaf()}}}},
+    }}}},
+}}}}
+
+
+def _stub_mapping(monkeypatch, raw=None):
+    """Stub the mapping fetch so enforcement tests are not degraded by accident."""
+    async def _get(index_pattern=None):
+        return NESTED_MAPPING if raw is None else raw
+
+    monkeypatch.setattr("mcp_server.wazuh.indexer._wazuh_indexer_mapping", _get)
+
+
 def _capture_dsl(monkeypatch):
     captured = {}
 
@@ -122,6 +152,7 @@ def _capture_dsl(monkeypatch):
         return {"aggregations": body.get("aggs", {})}
 
     monkeypatch.setattr("mcp_server.tools.dsl_query._wazuh_indexer_post", _post)
+    _stub_mapping(monkeypatch)
     return captured
 
 
@@ -149,7 +180,10 @@ DEPTH_TWO_AGG = {
 
 def test_dsl_query_forwards_nested_term_query_unchanged(monkeypatch):
     captured = _capture_dsl(monkeypatch)
-    _run(_tool(wazuh_alert_dsl_query)(DslQueryInput(query=NESTED_TERM, aggs=NESTED_AGG)))
+    out = json.loads(_run(_tool(wazuh_alert_dsl_query)(
+        DslQueryInput(query=NESTED_TERM, aggs=NESTED_AGG))))
+    assert out["_nested_validation"]["status"] == "enforced"
+    assert out["_nested_validation"]["evidence_reliability"] == "validated"
     assert captured["body"]["size"] == 0
     assert captured["body"]["query"] == NESTED_TERM
     assert captured["body"]["aggs"] == NESTED_AGG
@@ -157,20 +191,44 @@ def test_dsl_query_forwards_nested_term_query_unchanged(monkeypatch):
 
 def test_dsl_query_forwards_nested_aggregation_unchanged(monkeypatch):
     captured = _capture_dsl(monkeypatch)
-    _run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=NESTED_AGG)))
+    out = json.loads(_run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=NESTED_AGG))))
+    assert out["_nested_validation"]["status"] == "enforced"
     assert captured["body"]["aggs"] == NESTED_AGG
 
 
 def test_dsl_query_forwards_reverse_nested_unchanged(monkeypatch):
     captured = _capture_dsl(monkeypatch)
-    _run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=REVERSE_AGG)))
+    out = json.loads(_run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=REVERSE_AGG))))
+    assert out["_nested_validation"]["status"] == "enforced"
     assert captured["body"]["aggs"] == REVERSE_AGG
 
 
 def test_dsl_query_forwards_depth_two_nested_aggregation_unchanged(monkeypatch):
     captured = _capture_dsl(monkeypatch)
-    _run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=DEPTH_TWO_AGG)))
+    out = json.loads(_run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=DEPTH_TWO_AGG))))
+    assert out["_nested_validation"]["status"] == "enforced"
     assert captured["body"]["aggs"] == DEPTH_TWO_AGG
+
+
+def test_dsl_query_rejects_unwrapped_nested_leaf(monkeypatch):
+    """The unwrapped query is rejected before it reaches the index."""
+    captured = _capture_dsl(monkeypatch)
+    with pytest.raises(ValueError, match="data.ms-graph.evidence"):
+        _run(_tool(wazuh_alert_dsl_query)(DslQueryInput(
+            aggs={"comments": {"terms": {
+                "field": "data.ms-graph.evidence._comment"}}})))
+    assert "body" not in captured
+
+
+def test_dsl_query_reports_skipped_when_mapping_unavailable(monkeypatch):
+    """Fail-open is explicit: the query still runs, and the result is unverified."""
+    captured = _capture_dsl(monkeypatch)
+    _stub_mapping(monkeypatch, {"error": "Indexer API error: 503"})
+    out = json.loads(_run(_tool(wazuh_alert_dsl_query)(DslQueryInput(aggs=NESTED_AGG))))
+    assert out["_nested_validation"]["status"] == "skipped"
+    assert out["_nested_validation"]["reason"] == "mapping_error"
+    assert out["_nested_validation"]["evidence_reliability"] == "unverified"
+    assert captured["body"]["aggs"] == NESTED_AGG
 
 
 def test_focused_crawl_selects_depth_two_nested_leaves(monkeypatch):

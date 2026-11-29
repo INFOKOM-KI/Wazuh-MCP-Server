@@ -117,16 +117,20 @@ async def blueteam_index_schema(params: IndexSchemaInput) -> str:
 
     all_fields: dict[str, dict] = {}
     shape_indices: dict[str, dict[str, list[str]]] = {}
+    nested_by_field: dict[str, set] = {}
     field_counts: dict[str, int] = {}
     for index_name, index_body in raw.items():
         props = index_body.get("mappings", {}).get("properties", {})
         per_index: dict[str, dict] = {}
-        _flatten_props("", props, per_index)
+        per_index_nested: dict = {}
+        _flatten_props("", props, per_index, (), per_index_nested)
         field_counts[index_name] = len(per_index)
         for field, spec in per_index.items():
             all_fields[field] = spec
             by_shape = shape_indices.setdefault(field, {})
             by_shape.setdefault(_shape(spec), []).append(index_name)
+            nested_by_field.setdefault(field, set()).add(
+                tuple(per_index_nested.get(field, ())))
 
     # Determine target fields
     if params.fields:
@@ -148,6 +152,21 @@ async def blueteam_index_schema(params: IndexSchemaInput) -> str:
                 info["agg_safe"] = all(_shape_is_agg_safe(s) for s in by_shape)
             row = {"field": f, "exists": True, **info,
                    "agg_safe_field": _agg_safe_field(f, by_shape)}
+            # A nested leaf aggregates only inside a nested wrapper. Reporting it
+            # agg_safe would assert the silent-zero aggregation will work.
+            nested_ancestries = nested_by_field.get(f, set()) - {()}
+            row["nested_ancestry"] = (
+                list(next(iter(nested_ancestries)))
+                if len(nested_ancestries) == 1 else [])
+            if nested_ancestries:
+                row["nested_scope_required"] = True
+                row["agg_safe"] = False
+                # Still aggregatable, just not from the root document. Stating only
+                # agg_safe false would read as "this field cannot be aggregated".
+                row["agg_safe_in_nested_scope"] = True
+                if len(nested_ancestries) > 1:
+                    row["nested_ancestry_variants"] = sorted(
+                        list(a) for a in nested_ancestries)
             if spec.get("analyzer"):
                 row["analyzer"] = spec["analyzer"]
             if any("fielddata" in s.split("+")[1:] for s in by_shape):
@@ -185,7 +204,11 @@ async def blueteam_index_schema(params: IndexSchemaInput) -> str:
             lines.append(f"| `{r['field']}` | {variants} | - | {note} |")
         else:
             kw = "✅" if r["has_keyword_subfield"] else "-"
-            if r["agg_safe"]:
+            if r.get("nested_scope_required"):
+                wrappers = " > ".join(f"`{p}`" for p in r.get("nested_ancestry", []))
+                agg = (f"⚠️ aggregatable inside {wrappers}" if wrappers
+                       else "⚠️ aggregatable inside its nested wrapper (differs by index)")
+            elif r["agg_safe"]:
                 agg = "✅"
             elif r.get("fielddata"):
                 agg = "⚠️ fielddata: analyser decides the buckets"

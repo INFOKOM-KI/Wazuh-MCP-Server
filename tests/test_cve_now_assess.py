@@ -298,6 +298,14 @@ class TestToolScenarios:
         assert data["assessment"]["vulnerable_software_confirmed"] == "unknown"
 
     @pytest.mark.asyncio
+    async def test_markdown_states_the_catalog_is_not_time_filtered(self, rpc):
+        rpc.queue({"entries": [search_entry("CVE-2024-19", "WordPress plugin SQL injection")],
+                   "total": 1})
+        out = await blueteam_cve_now_attack_correlate(CveNowCorrelateInput(
+            alert=GENERIC_LOGIN_ALERT))
+        assert "not filtered to the alert window" in out
+
+    @pytest.mark.asyncio
     async def test_exploit_specific_alert_reaches_attack_specific(self, rpc):
         rpc.queue({"entries": [search_entry(
             "CVE-2024-12", "WordPress wp-scraper import.php file upload",

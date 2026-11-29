@@ -3,7 +3,7 @@
   "template": {
     "path": "tests/fixtures/wazuh-template.json",
     "sha256": "b2d182f49cc68957849e77fd2d79528fd2273ebaec1106c9661c9e320577a089",
-    "source": "Attachment reconstruction from stock Wazuh v4.13.0. Verified deltas from the attached wazuh-template.json: (1) + syscheck.audit.login_group.{id,name} (mapping-only); (2) + data.ms-graph.ipAddress (default_field-only); (3) - data.status mapping (the field stays in query.default_field). Re-run against the raw attachment to confirm the SHA-256.",
+    "source": "Verbatim copy of wazuh v4.14.11 extensions/elasticsearch/7.x/wazuh-template.json. Verified 2026-11-28: the upstream file at https://raw.githubusercontent.com/wazuh/wazuh/v4.14.11/extensions/elasticsearch/7.x/wazuh-template.json downloads to 84554 bytes and hashes to the same SHA-256 recorded above, byte-identical. The earlier note calling this a v4.13.0 reconstruction was wrong; the three deltas it described (syscheck.audit.login_group, data.ms-graph.ipAddress, data.status) are upstream v4.14.11 content, not local edits. Re-verify with: curl -s <url> | sha256sum",
     "derived": {
       "default_field_entries": 602,
       "mapping_leaves": 611,

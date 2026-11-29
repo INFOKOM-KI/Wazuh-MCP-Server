@@ -115,3 +115,5 @@ Structure it like this:
 6. This server is defensive-only. Recommend manual actions; never claim an IP was auto-blocked.
 7. Write in English.
 
+**Two guards on `wazuh_alert_dsl_query`.** A nested field needs every ancestor wrapper: copy `nested_ancestry` from `blueteam_index_schema` and nest outermost first. An unwrapped reference returns zero documents with no error, and the tool now rejects it. Credential fields (`data.pwd`, `data.aws.requestParameters.masterUserPassword`, `masterUsername`, `data.ms-graph.activationLockBypassCode`, `data.ms-graph.deviceHealthAttestationState.attestationIdentityKey`) cannot be used as a query or aggregation field at all; the tool refuses them before the search, so name a non-credential field instead of retrying with another clause. A `_nested_validation` block whose status is not `enforced` means the result is unverified: never quote `total: 0` from it as evidence of absence.
+

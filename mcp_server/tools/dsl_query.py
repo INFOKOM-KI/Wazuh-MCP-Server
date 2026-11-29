@@ -14,6 +14,9 @@ from mcp_server.core.redact import _redact_alert_data
 from mcp_server.core.toon import encode_toon
 from mcp_server.core.http_client import _handle_api_error
 from mcp_server.wazuh.indexer import _wazuh_indexer_post, _WAZUH_INDEX_PATTERNS
+from mcp_server.wazuh import indexer as _indexer
+from mcp_server.wazuh import nested as _nested
+from mcp_server.wazuh import credential_fields as _cred
 
 
 def _check_no_scripts(obj, path: str = "root") -> None:
@@ -26,6 +29,16 @@ def _check_no_scripts(obj, path: str = "root") -> None:
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
             _check_no_scripts(v, f"{path}[{i}]")
+
+
+def _nested_note(block: dict) -> str:
+    """Markdown line stating whether nested validation ran. Empty when enforced."""
+    if block.get("status") == "enforced":
+        return ""
+    return (f"> **Nested validation {block.get('status')}** ({block.get('reason')}). "
+            "These results are unverified: a zero here does not mean no matching "
+            "events.\n\n")
+
 
 class DslQueryInput(BaseModel):
     """Input model for wazuh_alert_dsl_query - structured OpenSearch DSL, aggregation-only.
@@ -256,6 +269,24 @@ async def wazuh_alert_dsl_query(params: DslQueryInput) -> str:
                        "Use 'aggs' + 'query' dicts instead to avoid JSON-in-JSON escaping issues.")
         body = json.loads(params.query_json)  # type: ignore[arg-type]
 
+    raw_mapping = await _indexer._wazuh_indexer_mapping(params.index_pattern)
+
+    # A credential field reference is an extraction primitive: bucket keys carry the
+    # values and a hit count confirms a guess. Redaction cannot fix that; check here.
+    try:
+        _cred.validate_or_raise(body, raw_mapping)
+    except _cred.CredentialFieldError as exc:
+        _audit_log("wazuh_alert_dsl_query", {"index": params.index_pattern},
+                   detail={"phase": "rejected", "reason": "credential_field",
+                           "fields": _cred.denied_fields(body, raw_mapping)},
+                   record_metric=False)
+        raise exc from None
+
+    _nested_map = _nested.NestedMap.from_mapping_response(raw_mapping)
+    _nested_check = _nested.validate(body, _nested_map)
+    _nested.validate_or_raise(_nested_check)
+    nested_block = _nested_check.as_payload()
+
     try:
         data = await _wazuh_indexer_post(
             body,
@@ -266,14 +297,16 @@ async def wazuh_alert_dsl_query(params: DslQueryInput) -> str:
 
     if params.response_format == "toon":
         toon_limit = None if _resolve_forensic_full_output(params) else CHARACTER_LIMIT
-        return encode_toon(_redact_alert_data(data, reveal_owned=params.reveal_owned, reveal_identities=params.reveal_identities,
-                                               forensic_token=params.forensic_token), limit=toon_limit)
+        payload = {"_nested_validation": nested_block,
+                   **_redact_alert_data(data, reveal_owned=params.reveal_owned, reveal_identities=params.reveal_identities,
+                                        forensic_token=params.forensic_token)}
+        return encode_toon(payload, limit=toon_limit)
 
     if params.response_format == "markdown":
         if isinstance(data.get("error"), str):
             return f"# DSL Query Error\n\n**Error**: {data['error']}\n\n**Detail**: {data.get('detail', 'N/A')}"
         aggs = data.get("aggregations", data.get("aggs", {}))
-        md = (f"# DSL Query Result\n\n**Index**: {params.index_pattern}\n\n"
+        md = (f"# DSL Query Result\n\n**Index**: {params.index_pattern}\n\n{_nested_note(nested_block)}"
               f"```json\n{json.dumps(_redact_alert_data(aggs, reveal_owned=params.reveal_owned, reveal_identities=params.reveal_identities, forensic_token=params.forensic_token), indent=2, default=str)}\n```")
         return _truncate_if_needed(
             md, params=params,
@@ -281,4 +314,7 @@ async def wazuh_alert_dsl_query(params: DslQueryInput) -> str:
                           "request response_format='json'. This tool returns aggregations, not "
                           "documents, so a field window does not apply.")
 
-    return _truncate_if_needed(json.dumps(_redact_alert_data(data, reveal_owned=params.reveal_owned, reveal_identities=params.reveal_identities, forensic_token=params.forensic_token), indent=2, default=str), params=params)
+    # Key first so a length cap cannot drop the marker before the data.
+    payload = {"_nested_validation": nested_block,
+               **_redact_alert_data(data, reveal_owned=params.reveal_owned, reveal_identities=params.reveal_identities, forensic_token=params.forensic_token)}
+    return _truncate_if_needed(json.dumps(payload, indent=2, default=str), params=params)

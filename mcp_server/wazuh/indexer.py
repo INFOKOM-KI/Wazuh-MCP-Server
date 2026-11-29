@@ -209,14 +209,27 @@ async def _wazuh_indexer_field_caps(fields: list[str],
 _AGG_SAFE_TYPES = ("keyword", "long", "integer", "double", "date", "boolean", "ip")
 
 
-def _flatten_props(prefix: str, props: dict, out: dict) -> None:
-    """Flatten nested mapping ``properties`` into dotted field paths."""
+def _flatten_props(prefix: str, props: dict, out: dict,
+                   nested_prefix: tuple = (),
+                   nested_out: Optional[dict] = None) -> None:
+    """Flatten nested mapping ``properties`` into dotted field paths.
+
+    When ``nested_out`` is a dict, each leaf also records the ordered tuple of
+    ``nested`` container paths above it, outermost first. A leaf outside any
+    container records ``()``. Without this the parent ``nested`` marker is lost
+    during the walk, and a caller cannot tell a nested leaf from a plain one.
+    """
     for name, spec in props.items():
         path = f"{prefix}.{name}" if prefix else name
         if isinstance(spec, dict) and "properties" in spec:
-            _flatten_props(path, spec["properties"], out)
+            child = nested_prefix
+            if spec.get("type") == "nested":
+                child = nested_prefix + (path,)
+            _flatten_props(path, spec["properties"], out, child, nested_out)
             continue
         out[path] = spec
+        if nested_out is not None:
+            nested_out[path] = nested_prefix
 
 
 def _shape(spec: dict) -> str:

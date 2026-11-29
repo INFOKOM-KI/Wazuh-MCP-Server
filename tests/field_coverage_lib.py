@@ -504,8 +504,8 @@ def derive_capabilities(index: TemplateIndex, overlay: dict, manifest: dict) -> 
         implemented_query = "generic_dsl_filter"
         implemented_aggregation = "generic_dsl_aggs"
         if nested_path:
-            implemented_query = "generic_dsl_nested_query (caller-supplied, unenforced)"
-            implemented_aggregation = "generic_dsl_nested_aggs (caller-supplied, unenforced)"
+            implemented_query = "generic_dsl_nested_query (enforced by nested.validate)"
+            implemented_aggregation = "generic_dsl_nested_aggs (enforced by nested.validate)"
         if mapping_type == "text":
             implemented_aggregation = "none_by_mapping"
         if spec:
@@ -535,7 +535,9 @@ def derive_capabilities(index: TemplateIndex, overlay: dict, manifest: dict) -> 
             in_mapping=leaf in index.mapping_leaves,
             nested_path=nested_path or "",
             nested_depth=depth,
-            nested_semantics_enforced=not bool(nested_path),
+            # P1: wazuh_alert_dsl_query validates nested scope for every leaf below,
+            # so the semantics are enforced rather than caller-supplied.
+            nested_semantics_enforced=True,
             mapping_query=mapping_query,
             mapping_aggregation=mapping_aggregation,
             implemented_retrieval=("generic_full_source "
@@ -609,7 +611,7 @@ def validate_capabilities(overlay: dict, index: TemplateIndex, manifest: dict,
         if row.nested_path and not row.mapping_query.startswith("nested"):
             errors.append(("capability_nested_missing",
                            f"'{row.path}': nested descendant needs nested query semantics"))
-        if row.nested_path and row.nested_semantics_enforced:
+        if row.nested_path and not row.nested_semantics_enforced:
             errors.append(("capability_nested_enforcement",
                            f"'{row.path}': nested semantics are not enforced by any tool"))
         for source in row.evidence_sources.split(","):

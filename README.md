@@ -1238,7 +1238,7 @@ The scan answers only when a body was read: `verdict="UNKNOWN"` with
 | `blueteam_ioc_search_bulk(ips=[...], detail_level="summary"\|"forensic")` | 1-25 IPs, one metered RapidAPI request each, sequential and spaced by `BLUETEAM_RAPIDAPI_MIN_INTERVAL`. Same IOC Search product as `blueteam_ioc_search`, so it needs only that subscription; use it when `blueteam_ip_intel_bulk` is not subscribed or the plan requires paced single lookups. No `raw` level. One failing IP is reported per IP and never hides the rest |
 | `wazuh_alert_focused_crawl` | surgical alert deep-dive (`rule_id`/`src_ip`/`sample_size`) |
 | `wazuh_alert_aggregate_analysis` | zero-doc full-index statistical summary |
-| `wazuh_alert_dsl_query` | raw OpenSearch DSL (script-injection guarded); nested MS Graph families need explicit `nested`/`reverse_nested` (see the tool docstring examples) |
+| `wazuh_alert_dsl_query` | raw OpenSearch DSL (script-injection guarded, aggregation-only). Nested MS Graph families need explicit `nested`/`reverse_nested`: an unwrapped leaf returns zero documents, so the tool rejects it and the response carries a `_nested_validation` block. Credential fields are refused outright |
 | `threatfox_ioc_search`, `threatfox_ioc_search_bulk` | direct ThreatFox search (vs the 6-provider aggregate) |
 | `crowdsec_ip_reputation_bulk` / `otx_lookup_bulk` / `urlhaus_lookup_bulk` | bulk enrich up to N IOCs |
 | `blueteam_index_schema` | discover index field mappings |
@@ -1256,6 +1256,14 @@ The scan answers only when a body was read: `verdict="UNKNOWN"` with
 | `blueteam_yara_rule_validate(rule_source)` | compile a rule with yara-x + yaraQA-style findings (naming, short atoms, `fullword` misuse) |
 | `blueteam_yara_rule_generate(mode, …)` | draft a rule from a Wazuh alert pattern (`mode="alert"`), a sample under `BLUETEAM_ALLOWED_PATHS` (`mode="file"`), or raw text |
 | `blueteam_yara_rule_save(rule_source, …)` | write a VALIDATED rule to the staging dir (`BLUETEAM_YARA_RULES_DIR`); needs `wazuh:write` |
+
+**Two guards on `wazuh_alert_dsl_query`.** Both run on the assembled body before the search, so the structured and `query_json` paths reach them equally.
+
+1. *Nested scope.* A leaf under a `nested` container needs every ancestor wrapper. Read `nested_ancestry` from `blueteam_index_schema` and nest outermost first; a depth-2 leaf takes two wrappers. An unwrapped or wrongly wrapped reference is rejected with the missing paths named. When the mapping cannot be read the check degrades instead, and the response says so.
+2. *Credential fields.* `data.pwd`, `data.aws.requestParameters.masterUserPassword`, `masterUsername`, `data.ms-graph.activationLockBypassCode` and `data.ms-graph.deviceHealthAttestationState.attestationIdentityKey` cannot be named as query or aggregation fields. A `terms` aggregation would return their values as bucket keys, and any query on them returns a hit count that confirms a guess. This check **fails closed**: an implicit `query_string` default-field search, a wildcard that can match a protected path, query text that cannot be scanned, and unrecognised clauses are all rejected rather than forwarded.
+
+Read `_nested_validation` in every response. `enforced` with an empty `problems` list is the only status that supports a negative finding; `warned` and `skipped` both mean unverified, and `evidence_reliability` says which. When a request is rejected, correct the field reference. Retrying the same body returns the same error.
+
 | `blueteam_sigma_rule_generate(mode, …)` | draft a Sigma rule from a Wazuh alert pattern (`mode="alert"`) or raw text (`mode="text"`). Returns `coverage="draft"` or `"no-values"` |
 | `blueteam_sigma_rule_validate(rule_source)` | YAML + schema check, plus a pySigma parse when pySigma is installed. `engine` names the stages that ran |
 | `blueteam_sigma_rule_convert(rule_source, output_format)` | Sigma → OpenSearch: `lucene` (query string), `dsl` (`_search` body), `monitor` (Dashboards alerting monitor), `saved_search` |

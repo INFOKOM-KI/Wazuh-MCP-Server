@@ -34,7 +34,7 @@ BASELINE = {
     "evidence": {"mapping_only": 0, "generic_implementation": 761,
                  "specialized_implementation": 69, "executable_test": 761,
                  "field_level_tests": 3, "no_handling_path": 0,
-                 "nested_unenforced": 57, "text_no_aggregation_path": 15},
+                 "nested_unenforced": 0, "text_no_aggregation_path": 15},
 }
 
 
@@ -115,13 +115,13 @@ def test_text_leaves_have_no_aggregation_path(model):
             assert row.implemented_aggregation == "none_by_mapping", row.path
 
 
-def test_nested_leaves_carry_the_enforcement_warning(model):
+def test_nested_leaves_are_enforced(model):
     nested = [row for row in model["rows"] if row.nested_path]
     assert len(nested) == BASELINE["nested_required"]
     for row in nested:
         assert row.mapping_query == "nested_required", row.path
-        assert row.nested_semantics_enforced is False, row.path
-        assert "unenforced" in row.implemented_query, row.path
+        assert row.nested_semantics_enforced is True, row.path
+        assert "enforced by nested.validate" in row.implemented_query, row.path
 
 
 def test_defective_leaves_match_tool_degrading_refs(model):

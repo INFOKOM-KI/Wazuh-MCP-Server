@@ -36,10 +36,8 @@ _REDACT_SALT = os.environ.get(
 _REDACT_EMAIL_RE = re.compile(
     r"(?<![a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]{1,64})@([a-zA-Z0-9.-]{1,255}\.[a-zA-Z]{2,})")
 
-# Memoize string redaction results. The string path is pure given (data, policy,
-# reveal, layer toggles), so repeated identical payloads are redacted once.
-# Bounded LRU - the redaction boundary is a hot path (called per tool + audit),
-# and identical alert text recurs constantly across batch lookups.
+# Bounded LRU. The string path is pure per (data, policy, reveal, layer toggles) and
+# identical alert text recurs across batch lookups.
 _REDACT_MEMO: OrderedDict = OrderedDict()
 _REDACT_MEMO_MAX = 2000
 _REDACT_MEMO_MAX_STR = 50_000  # don't memoize very large strings (memory)
@@ -123,18 +121,28 @@ _CREDENTIAL_KEY_ALLOWLIST: frozenset[str] = frozenset({
 
 
 def _is_credential_path(path: str) -> bool:
+    """True when this response path carries a credential value.
+
+    Response paths arrive with transport prefixes - ``_source.``, ``hits.hits._source.``,
+    ``aggregations.<name>.hits.hits._source.`` - so a classified path is matched at a
+    segment boundary rather than only from the root. Without that, a field listed in
+    ``_CREDENTIAL_PATHS`` was masked at the bare path and returned in clear from every
+    wrapped one; only fields whose name ends in a credential suffix survived nesting.
+    """
     if path in _CREDENTIAL_KEY_ALLOWLIST:
         return False
     if path in _CREDENTIAL_PATHS:
         return True
+    if any(path.endswith("." + known) for known in _CREDENTIAL_PATHS):
+        return True
+    if any(path.endswith("." + allowed) for allowed in _CREDENTIAL_KEY_ALLOWLIST):
+        return False
     return bool(_CREDENTIAL_SUFFIX_RE.search(path.rsplit(".", 1)[-1]))
 
 _POLICIES = ("full", "protect_victim", "raw")
 
-# Layer 6 (protect_victim): bare hostname/agent-name candidates in aggregation
-# bucket "key" values and hostname-context dict keys. Narrow pattern - lowercase
-# single-label, must contain a digit or hyphen - so common words ("web", "high",
-# rule descriptions, countries) and CVE-style tokens never get masked.
+# Layer 6: mask bare hostname candidates in bucket keys and hostname-context keys.
+# Lowercase single-label with a digit or hyphen, so common words and CVE tokens survive.
 _HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _HOSTNAME_CONTEXT_KEYS = ("host", "hostname", "server", "node", "host_name")
 

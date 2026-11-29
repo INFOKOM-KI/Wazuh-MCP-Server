@@ -120,6 +120,19 @@ def test_query_expansion_maps_indonesian_to_english():
     # an English prompt gains no Indonesian noise
     assert _expand_query("brute force ssh") == "brute force ssh"
 
+def test_jaringan_expands_to_network_without_firewall():
+    """`jaringan` is the generic word for network; it must not pull in firewall tools."""
+    from mcp_server.tools.prompt_router import _expand_query
+    out = _expand_query("serangan jaringan")
+    assert "network" in out
+    assert "firewall" not in out
+
+
+def test_firewall_prompt_still_expands_firewall():
+    from mcp_server.tools.prompt_router import _expand_query
+    assert "firewall" in _expand_query("blokir fw")
+    assert "firewall" in _expand_query("firewall rules")
+
 
 def test_tokenize_contract_unchanged_by_expansion():
     """Expansion lives in _expand_query; _tokenize keeps its documented contract."""

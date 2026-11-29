@@ -783,12 +783,3 @@ def test_live_lookup_smoke():
     record = asyncio.run(cve_now.lookup("CVE-2021-44228"))
     assert record and record["kev"]["listed"] is True
     assert "sazabi" not in json.dumps(record).lower()
-
-
-    @pytest.mark.asyncio
-    async def test_markdown_states_the_catalog_is_not_time_filtered(self, rpc):
-        rpc.queue({"entries": [search_entry("CVE-2024-19", "WordPress plugin SQL injection")],
-                   "total": 1})
-        out = await blueteam_cve_now_attack_correlate(CveNowCorrelateInput(
-            alert=GENERIC_LOGIN_ALERT))
-        assert "not filtered to the alert window" in out

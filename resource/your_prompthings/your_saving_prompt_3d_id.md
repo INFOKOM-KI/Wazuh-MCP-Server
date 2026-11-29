@@ -113,3 +113,5 @@ Structure it like this:
 6. Server ini hanya defensif. Sarankan tindakan manual; jangan pernah mengklaim sebuah IP diblokir otomatis.
 7. Tulis dalam Bahasa Indonesia.
 
+**Dua penjaga pada `wazuh_alert_dsl_query`.** Field bertipe nested memerlukan seluruh pembungkus leluhurnya: salin `nested_ancestry` dari `blueteam_index_schema` lalu bungkus dari terluar. Rujukan tanpa pembungkus mengembalikan nol dokumen tanpa error, dan tool sekarang menolaknya. Field kredensial (`data.pwd`, `data.aws.requestParameters.masterUserPassword`, `masterUsername`, `data.ms-graph.activationLockBypassCode`, `data.ms-graph.deviceHealthAttestationState.attestationIdentityKey`) tidak boleh dipakai sebagai field query maupun agregasi; tool menolaknya sebelum pencarian, jadi pilih field non-kredensial alih-alih mencoba klausa lain. Blok `_nested_validation` yang statusnya bukan `enforced` berarti hasilnya belum terverifikasi: jangan kutip `total: 0` darinya sebagai bukti tidak ada aktivitas.
+

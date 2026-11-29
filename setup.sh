@@ -1527,4 +1527,4 @@ echo '  {
 echo ""
 echo "Test locally first: mcp-server-blueteam"
 echo ""
-echo "For a persistent remote service, see the systemd unit in README.md."
+echo "For a persistent remote service, see the systemd unit in docs/INSTALL.md (Section 9)."
