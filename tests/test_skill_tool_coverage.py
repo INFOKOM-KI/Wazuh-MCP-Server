@@ -119,6 +119,7 @@ SECTION_CATEGORIES: dict[str, set[str]] = {
     },
     "Local case RAG": {"rag_kb"},
     "Investigation memory": {"memory"},
+    "Result memory": {"memory"},
     "Email / breach / domain forensics": {
         "domain_permute", "stealer_log", "wazuh_compromised", "wazuh_domain",
         "wazuh_email", "provider_rapidapi",

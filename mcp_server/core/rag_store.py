@@ -69,6 +69,13 @@ CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source);
 # Created after the column migrations: on a store that predates parent_id, an index on
 # that column fails until the ALTER has run.
 _PARENT_INDEX = "CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_id)"
+# Partition is the security boundary: rows are filtered on it inside the SQL that
+# builds the search matrix, so a foreign partition never reaches the scoring stage.
+_PARTITION_INDEX = "CREATE INDEX IF NOT EXISTS idx_chunks_partition ON chunks(partition)"
+# Partition and policy are both part of the analysis scope, so they are indexed
+# together: a retrieval filters on the pair, never on one of them.
+_SCOPE_INDEX = ("CREATE INDEX IF NOT EXISTS idx_chunks_scope "
+                "ON chunks(partition, policy_fingerprint)")
 
 
 # Columns added after the first release. CREATE TABLE IF NOT EXISTS says nothing about
@@ -76,6 +83,8 @@ _PARENT_INDEX = "CREATE INDEX IF NOT EXISTS idx_chunks_parent ON chunks(parent_i
 _COLUMN_MIGRATIONS = (
     ("parent_id", "TEXT NOT NULL DEFAULT ''"),
     ("is_parent", "INTEGER NOT NULL DEFAULT 0"),
+    ("partition", "TEXT NOT NULL DEFAULT 'default'"),
+    ("policy_fingerprint", "TEXT NOT NULL DEFAULT ''"),
 )
 
 # Module level singleton, mirrors rerank.py's encoder pattern.
@@ -229,15 +238,20 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                 "would fail on the missing column. Restore write access to the "
                 "file, or point BLUETEAM_RAG_DB at a fresh path and re-ingest."
             ) from exc
+    for index in (_PARENT_INDEX, _PARTITION_INDEX, _SCOPE_INDEX):
+        _create_index(conn, index)
+    conn.commit()
+
+
+def _create_index(conn: sqlite3.Connection, statement: str) -> None:
     try:
-        conn.execute(_PARENT_INDEX)
+        conn.execute(statement)
     except sqlite3.Error as exc:
         raise MigrationError(
-            f"cannot create the parent index on {_db_path()}: {exc}. Restore write "
-            "access to the file, or point BLUETEAM_RAG_DB at a fresh path and "
+            f"cannot create index {statement!r} on {_db_path()}: {exc}. Restore "
+            "write access to the file, or point BLUETEAM_RAG_DB at a fresh path and "
             "re-ingest."
         ) from exc
-    conn.commit()
 
 
 def _chunk_id(source: str, seq: int, text: str) -> str:
@@ -280,8 +294,9 @@ def _write_rows(rows: list[tuple]) -> tuple[int, int]:
         if kept:
             conn.executemany(
                 "INSERT OR REPLACE INTO chunks "
-                "(id, source, seq, text, meta, model, dim, vec, created_at, parent_id, is_parent) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, source, seq, text, meta, model, dim, vec, created_at, parent_id, "
+                "is_parent, partition, policy_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 kept,
             )
             conn.commit()
@@ -308,15 +323,25 @@ def _build_stats(rows: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
     return tf, df
 
 
-def _load_matrix(model: str, sources: Optional[list[str]]):
-    """Return ``(matrix, rows)`` for ``model``, cached across queries."""
+def _load_matrix(model: str, sources: Optional[list[str]],
+                 partitions: Optional[list[str]] = None,
+                 policies: Optional[list[str]] = None,
+                 include_analysis: bool = False,
+                 analysis_only: bool = False):
+    """Return ``(matrix, rows)`` for ``model``, cached across queries.
+
+    ``partitions`` is applied in SQL, before the matrix exists, so an unauthorized
+    row is never scored rather than being filtered out of a ranked result.
+    """
     global _cache_key, _cache_rows, _cache_matrix, _cache_stats
     import numpy as np
 
     path = _db_path()
     if not os.path.exists(path):
         return None, []
-    key = (path, os.stat(path).st_mtime_ns, model, tuple(sources or ()))
+    key = (path, os.stat(path).st_mtime_ns, model, tuple(sources or ()),
+           tuple(sorted(partitions or ())), tuple(sorted(policies or ())),
+           bool(include_analysis), bool(analysis_only))
     with _cache_lock:
         if _cache_key == key and _cache_matrix is not None:
             return _cache_matrix, _cache_rows
@@ -327,6 +352,19 @@ def _load_matrix(model: str, sources: Optional[list[str]]):
         if sources:
             sql += f" AND source IN ({','.join('?' * len(sources))})"
             args.extend(sources)
+        if analysis_only:
+            sql += " AND source LIKE 'analysis:%'"
+        elif not include_analysis:
+            # Independent of the source filter, not an else: a generic caller that
+            # names an analysis source explicitly must still get nothing. Analysis
+            # rows carry their own partition, and only the scoped path may see them.
+            sql += " AND source NOT LIKE 'analysis:%'"
+        if partitions:
+            sql += f" AND partition IN ({','.join('?' * len(partitions))})"
+            args.extend(partitions)
+        if policies:
+            sql += f" AND policy_fingerprint IN ({','.join('?' * len(policies))})"
+            args.extend(policies)
         with contextlib.closing(_connect()) as conn:
             # A read migrates too: this SELECT depends on parent_id.
             _ensure_schema(conn)
@@ -352,11 +390,16 @@ def _load_matrix(model: str, sources: Optional[list[str]]):
 
 
 def _search_sync(query_vec_bytes: bytes, model: str, k: int,
-                 sources: Optional[list[str]]) -> list[dict]:
+                 sources: Optional[list[str]],
+                 partitions: Optional[list[str]] = None,
+                 policies: Optional[list[str]] = None,
+                 include_analysis: bool = False,
+                 analysis_only: bool = False) -> list[dict]:
     """Dot-product top-k over the (already normalized) corpus matrix."""
     import numpy as np
 
-    matrix, rows = _load_matrix(model, sources)
+    matrix, rows = _load_matrix(model, sources, partitions, policies, include_analysis,
+                                analysis_only)
     if matrix is None or not rows:
         return []
     query_vec = np.frombuffer(query_vec_bytes, dtype=np.float32)
@@ -415,6 +458,8 @@ async def add_documents(docs: list[dict]) -> tuple[int, Optional[str]]:
             json.dumps(doc.get("meta") or {}, ensure_ascii=False),
             config.rag.model, int(matrix.shape[1]), matrix[i].tobytes(), now,
             parent_id, is_parent,
+            str(doc.get("partition") or "default"),
+            str(doc.get("policy") or ""),
         ))
     inserted, dropped = await asyncio.to_thread(_write_rows, rows)
     if dropped:
@@ -464,7 +509,25 @@ def _group_sync(hits: list[dict]) -> list[dict]:
 
 
 async def query(text: str, top_k: Optional[int] = None,
-                sources: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
+                sources: Optional[list[str]] = None,
+                partitions: Optional[list[str]] = None,
+                policies: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
+    """Generic corpus retrieval. Never returns analysis rows.
+
+    The analysis-visibility flags live on the private ``_query`` and are set only by
+    ``query_scoped``, which validates the partition and policy first. They are not
+    parameters here, so a generic caller cannot switch them on.
+    """
+    return await _query(text, top_k=top_k, sources=sources, partitions=partitions,
+                        policies=policies, include_analysis=False, analysis_only=False)
+
+
+async def _query(text: str, top_k: Optional[int] = None,
+                 sources: Optional[list[str]] = None,
+                 partitions: Optional[list[str]] = None,
+                 policies: Optional[list[str]] = None,
+                 include_analysis: bool = False,
+                 analysis_only: bool = False) -> tuple[list[dict], Optional[str]]:
     """Stage 1 retrieval: high-recall candidate set for the reranker.
     Returns ``(hits, status)`` sorted by descending vector score. ``status`` is
     ``None`` on success, else ``"empty"`` / ``"disabled"`` / ``"unavailable: ..."``
@@ -482,16 +545,39 @@ async def query(text: str, top_k: Optional[int] = None,
     if matrix is None:
         return [], status
     vec = matrix[0].tobytes()
-    hits = await asyncio.to_thread(_search_sync, vec, config.rag.model, k, sources)
+    hits = await asyncio.to_thread(_search_sync, vec, config.rag.model, k, sources,
+                                   partitions, policies, include_analysis, analysis_only)
     if hits and config.rag.parent_child:
         grouped = await asyncio.to_thread(_group_sync, hits)
         ceiling = config.rag.max_candidates
         if len(grouped) < k < ceiling:
             wider = await asyncio.to_thread(
-                _search_sync, vec, config.rag.model, ceiling, sources)
+                _search_sync, vec, config.rag.model, ceiling, sources, partitions,
+                policies, include_analysis, analysis_only)
             grouped = await asyncio.to_thread(_group_sync, wider)
         return (grouped, None) if grouped else ([], "no_corpus")
     return (hits, None) if hits else ([], "no_corpus")
+
+
+async def query_scoped(text: str, *, partitions: Optional[list[str]],
+                       policies: Optional[list[str]],
+                       top_k: Optional[int] = None,
+                       sources: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
+    """Scoped retrieval for analysis memory. Fails closed on an empty scope.
+
+    ``query`` keeps its permissive default for generic corpus lookups: an omitted
+    filter means "everything", which is fine for cases and playbooks. Analysis
+    memory may not inherit that: a caller without a partition or a policy context
+    gets no hits rather than an unrestricted search.
+    """
+    if not partitions or not policies:
+        return [], "scope_required"
+    # Exactly one partition-policy pair. Independent IN filters over two lists would
+    # accept the cross product, which authorizes pairs nobody granted.
+    if len(set(partitions)) != 1 or len(set(policies)) != 1:
+        return [], "scope_invalid"
+    return await _query(text, top_k=top_k, sources=sources, partitions=partitions,
+                        policies=policies, include_analysis=True, analysis_only=True)
 
 
 async def token_stats(sources: Optional[list[str]] = None) -> tuple[dict[str, int], dict[str, int]]:

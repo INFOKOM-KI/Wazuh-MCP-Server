@@ -22,6 +22,7 @@ Before you pick tools, send the analyst's own question to `blueteam_prompt_route
 
 
 8. If memory is enabled, call `blueteam_memory_recall(srcip="<ip>")` for the top source IPs and name any prior analyst verdict with its age. An empty result means no recorded history, which is not the same as a clean verdict, and the envelope is advisory: it never overrides what this window shows.
+When the same question has been analysed before, `blueteam_memory_search(query=..., subject=...)` returns the stored conclusions with their claim class and evidence count, and `blueteam_memory_digest(query=...)` gives the compact version for your notes. Both are limited to the partitions your client's key can read, and `blueteam_memory_fetch(memref=...)` returns the sanitized body a replay handed back, never the original alert.
 
 **Attacker-IOC enrichment:** for the indicators the analysis identifies as attacker-related, call `blueteam_offensive_agency_lookup(indicators=[...], selection_basis=..., evidence_ref=...)` with the attacker source/destination IPs, C2 IPs, CIDRs, and domains. Do not pass every srcip or dstip, victim IPs, internal ranges, normal destinations, benign domains, or unrelated IOCs. For each matched public IP, call `blueteam_offensive_agency_host(ip=..., lookup_reference=...)` with the reference from the lookup result. The selection is caller-asserted; do not describe it as analyst-verified. A match means an exposed agent console was observed, not that the host attacked you; a not-found result is not a clean verdict.
 

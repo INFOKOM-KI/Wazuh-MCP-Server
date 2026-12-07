@@ -858,6 +858,12 @@ class RAGConfig:
             )
 
 
+# Namespace and tenant names only ever feed a hash input, never SQL or a path, so
+# this is about stable identity rather than injection. Kept narrow so a typo in a
+# deployment variable is loud at startup instead of producing a second partition.
+_IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
 @dataclass
 class MemoryConfig:
     """Typed investigation memory store (core/memory_store.py).
@@ -876,6 +882,27 @@ class MemoryConfig:
     # Retention window, from the last confirmation. 0 keeps units forever, the same
     # convention as BLUETEAM_IOC_STORE_TTL and BLUETEAM_FALSE_POSITIVE_TTL.
     ttl_seconds: int = 7776000
+    # Result memory (core/memory_store.py payload/memo/memory_ref, driven by
+    # core/memory_engine.py). Separate switch from ``enabled``: units and cached
+    # results have different retention and can be enabled independently.
+    memo_enabled: bool = False
+    # Identity dimensions of the security partition. A namespace identifies the
+    # cluster whose data answered the query; there is no hostname fallback, because
+    # two clusters behind one host, or one cluster behind a changing host, both make
+    # the hostname the wrong discriminator.
+    data_namespace: str = ""
+    tenant_id: str = "default"
+    memo_ttl_seconds: int = 300
+    # L2 analysis retention, independent of the snapshot cache: an analysis is the
+    # record of a conclusion, a snapshot is a short-lived copy of one tool result.
+    # 0 means the row is written already expired, matching the memo TTL convention.
+    analysis_ttl_seconds: int = 7776000
+    # Provisioning assumption, not a measured watermark: the age at which a closed
+    # window is treated as settled. Real Wazuh ingest delay is unmeasured here.
+    memo_ingest_lag_seconds: int = 900
+    memo_max_rows: int = 2000
+    payload_max_bytes: int = 131072
+    memo_db_busy_ms: int = 250
 
     @classmethod
     def from_env(cls) -> "MemoryConfig":
@@ -884,6 +911,17 @@ class MemoryConfig:
             db_path=os.environ.get("BLUETEAM_MEM_DB", "").strip(),
             max_units_per_subject=int(os.environ.get("BLUETEAM_MEM_MAX_UNITS_PER_SUBJECT", "50")),
             ttl_seconds=int(os.environ.get("BLUETEAM_MEM_TTL", "7776000")),
+            memo_enabled=_bool(os.environ.get("BLUETEAM_MEMO_ENABLED", "false")),
+            data_namespace=os.environ.get("BLUETEAM_DATA_NAMESPACE", "").strip(),
+            tenant_id=os.environ.get("BLUETEAM_TENANT_ID", "default").strip() or "default",
+            memo_ttl_seconds=int(os.environ.get("BLUETEAM_MEMO_TTL_SECONDS", "300")),
+            analysis_ttl_seconds=int(
+                os.environ.get("BLUETEAM_ANALYSIS_TTL_SECONDS", "7776000")),
+            memo_ingest_lag_seconds=int(
+                os.environ.get("BLUETEAM_MEMO_INGEST_LAG_SECONDS", "900")),
+            memo_max_rows=int(os.environ.get("BLUETEAM_MEMO_MAX_ROWS", "2000")),
+            payload_max_bytes=int(os.environ.get("BLUETEAM_PAYLOAD_MAX_BYTES", "131072")),
+            memo_db_busy_ms=int(os.environ.get("BLUETEAM_MEMO_DB_BUSY_MS", "250")),
         )
 
     def validate(self) -> None:
@@ -900,6 +938,41 @@ class MemoryConfig:
             raise ConfigurationError("BLUETEAM_MEM_MAX_UNITS_PER_SUBJECT must be >= 1")
         if self.ttl_seconds < 0:
             raise ConfigurationError("BLUETEAM_MEM_TTL must be >= 0 (0 keeps units forever)")
+
+        if self.memo_enabled:
+            if not self.db_path:
+                raise ConfigurationError(
+                    "BLUETEAM_MEMO_ENABLED=true requires BLUETEAM_MEM_DB to be set"
+                )
+            if not self.data_namespace:
+                raise ConfigurationError(
+                    "BLUETEAM_MEMO_ENABLED=true requires BLUETEAM_DATA_NAMESPACE. "
+                    "There is no hostname fallback: name the cluster whose data answers "
+                    "the query, so a cached result cannot cross clusters."
+                )
+        for flag, value in (("BLUETEAM_DATA_NAMESPACE", self.data_namespace),
+                            ("BLUETEAM_TENANT_ID", self.tenant_id)):
+            if value and not _IDENTITY_RE.fullmatch(value):
+                raise ConfigurationError(
+                    f"{flag} must match {_IDENTITY_RE.pattern} (got {value!r})"
+                )
+        if self.memo_ttl_seconds < 0:
+            raise ConfigurationError("BLUETEAM_MEMO_TTL_SECONDS must be >= 0")
+        if self.analysis_ttl_seconds < 0:
+            raise ConfigurationError(
+                "BLUETEAM_ANALYSIS_TTL_SECONDS must be >= 0 (0 writes an analysis "
+                "already expired, matching the memo TTL convention)")
+        if self.memo_ingest_lag_seconds < 0:
+            raise ConfigurationError("BLUETEAM_MEMO_INGEST_LAG_SECONDS must be >= 0")
+        if self.memo_max_rows < 1:
+            raise ConfigurationError("BLUETEAM_MEMO_MAX_ROWS must be >= 1")
+        if not 1024 <= self.payload_max_bytes <= 1048576:
+            raise ConfigurationError(
+                "BLUETEAM_PAYLOAD_MAX_BYTES must be 1024 <= n <= 1048576 "
+                f"(got {self.payload_max_bytes})"
+            )
+        if not 1 <= self.memo_db_busy_ms <= 60000:
+            raise ConfigurationError("BLUETEAM_MEMO_DB_BUSY_MS must be 1 <= n <= 60000")
 
 
 @dataclass

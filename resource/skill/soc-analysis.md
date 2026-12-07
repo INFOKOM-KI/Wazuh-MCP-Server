@@ -566,6 +566,46 @@ age out after 90 days without a reconfirmation, and duplicate reasons fold into 
 combined `support_count`. So a reason can vanish from recall while the decision stays, and a large
 `support_count` means the evidence was repeated rather than that it is recent.
 
+### Result memory (opt-in, needs `BLUETEAM_MEMO_ENABLED` + `BLUETEAM_MEM_DB` + `BLUETEAM_DATA_NAMESPACE`)
+
+A separate switch from investigation memory, with its own retention. `BLUETEAM_MEMO_ENABLED`
+defaults to `false`; it reuses `BLUETEAM_MEM_DB` for the file and cannot start without
+`BLUETEAM_DATA_NAMESPACE`, because a cached result must never cross clusters. A tool result
+cached with `memo=True` is kept for 300 s (`BLUETEAM_MEMO_TTL_SECONDS`); the analyses built
+from those results are kept for 90 days (`BLUETEAM_ANALYSIS_TTL_SECONDS`), and `0` writes an
+analysis that is already expired. A privileged request is never captured: a forensic token or
+a reveal/redaction override makes the call ineligible instead of storing it.
+
+Ask memory before re-deriving. `blueteam_memory_search` fits when you have a question and a
+subject, `blueteam_memory_digest` when the client needs a bounded view to paste into a report,
+and `blueteam_memory_fetch` only for a memref a replay already returned. Nothing calls these on
+your behalf: the server cannot push text into a session, so a run that never asks pays for the
+cache without using it.
+
+| Want | Tool |
+|---|---|
+| Read a stored result snapshot | `blueteam_memory_fetch(memref="mem:...", mode="full")` |
+| Search prior analyses by meaning | `blueteam_memory_search(query="credential stuffing", subject="srcip:...")` |
+| Compact context before an investigation | `blueteam_memory_digest(query="repeated ssh failures", subject="srcip:...")` |
+
+`blueteam_memory_digest` returns a compact, on-demand view of those analyses. It keeps
+claim classes separate, lists evidence counts and analysis ids instead of bodies, and
+says when retrieval was incomplete or the digest was truncated. Nothing renders it
+automatically: the server cannot push text into a conversation, so the client asks for
+the digest and decides what to keep.
+
+`blueteam_memory_search` looks through the analyses the caller is entitled to see: it
+searches one canonical `(partition, policy)` pair per permission the caller's own
+scopes grant, and returns nothing when those scopes grant no memory scope. It returns
+only current revisions, and it never merges claim classes: an `inferred_assessment`
+comes back as an inference, not as an observed Wazuh fact. Use `subject`,
+`analysis_type`, `claim_class` and `since` to narrow it.
+
+`blueteam_memory_fetch` resolves a snapshot reference produced by a replayed result. It returns the
+sanitized body that was stored, and only for a caller holding the same security partition; another
+principal, tenant, namespace, or permission set gets `not_found`. It is not forensic retrieval:
+original unredacted Wazuh evidence is not reachable through it.
+
 Ranking is a vector recall plus an optional term-weighted lexical blend, then an optional
 cross-encoder rerank. `vector_weight` defaults to `1.0` (vector only); set it to `0.3` when an exact
 indicator matters more than paraphrase, since the lexical leg scores bigrams and IOC-shaped tokens

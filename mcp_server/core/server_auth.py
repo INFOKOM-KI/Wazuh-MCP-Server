@@ -25,6 +25,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
@@ -119,6 +120,83 @@ class ServerAuthManager:
 
 # Module
 auth_manager = ServerAuthManager()
+
+
+@dataclass(frozen=True)
+class CallerIdentity:
+    """Who is making the current call, as far as the memory layer is concerned.
+
+    Derived from the authenticated API key only. Nothing a caller can put in a tool
+    parameter reaches this structure, so a request cannot name its own partition.
+    """
+    principal_hash: str
+    scopes: frozenset[str] = frozenset({READ_SCOPE})
+    authenticated: bool = False
+
+
+# stdio has no request to authenticate. Memory stays off on that transport unless the
+# operator declares a principal label, which is an assertion of process ownership
+# rather than an identity check.
+_STDIO_PRINCIPAL = os.environ.get("BLUETEAM_STDIO_PRINCIPAL", "").strip()
+
+_caller: ContextVar[Optional[CallerIdentity]] = ContextVar("blue_team_caller", default=None)
+
+# Which transport this execution is really on. Bound at the entry point, never
+# inferred: "no caller identity" is not evidence of stdio, and a request that skips
+# the HTTP middleware must not be able to inherit the stdio label.
+HTTP_TRANSPORT = "http"
+STDIO_TRANSPORT = "stdio"
+_transport: ContextVar[Optional[str]] = ContextVar("blue_team_transport", default=None)
+
+
+def set_transport(name: str):
+    """Bind the transport for the current execution. Returns the reset token."""
+    return _transport.set(name)
+
+
+def reset_transport(token) -> None:
+    _transport.reset(token)
+
+
+def current_transport() -> Optional[str]:
+    return _transport.get()
+
+
+def set_caller(identity: CallerIdentity):
+    """Bind the identity for the current request. Returns the reset token."""
+    return _caller.set(identity)
+
+
+def reset_caller(token) -> None:
+    _caller.reset(token)
+
+
+def current_caller() -> Optional[CallerIdentity]:
+    return _caller.get()
+
+
+def memory_identity() -> Optional[CallerIdentity]:
+    """The identity memory may partition on, or None when nothing trustworthy says.
+
+    The transport decides which identity source applies, and it is read from an
+    explicit binding rather than inferred from a missing caller. A missing identity
+    on HTTP is a refusal, not a hint that the request might be stdio. An unbound
+    transport refuses too: an execution path that did not go through a known entry
+    point gets no memory.
+    """
+    transport = _transport.get()
+    if transport == HTTP_TRANSPORT:
+        identity = _caller.get()
+        # Granting an anonymous caller a read-only identity would let every
+        # anonymous caller share one partition with every other.
+        return identity if identity is not None and identity.authenticated else None
+    if transport == STDIO_TRANSPORT:
+        if not _STDIO_PRINCIPAL:
+            return None
+        return CallerIdentity(
+            principal_hash=hashlib.sha256(_STDIO_PRINCIPAL.encode()).hexdigest(),
+            scopes=frozenset({READ_SCOPE}), authenticated=False)
+    return None
 
 
 MAX_BODY_BYTES = 1_000_000   # 1 MB JSON-RPC request cap
@@ -274,17 +352,17 @@ class APIAuthMiddleware(BaseHTTPMiddleware):
         return WRITE_SCOPE if tool_name in self._write_tools else None
 
     async def dispatch(self, request: Request, call_next):
-        # 1. Inbound rate limit (per client IP) before any other work.
+        # Inbound rate limit (per client IP) before any other work.
         client_ip = request.client.host if request.client else "unknown"
         if not _rate_limiter.allow(client_ip):
             return JSONResponse({"error": "Too many requests"}, status_code=429)
 
-        # 2. Origin validation reject cross-origin browser requests.
+        # Origin validation: reject cross-origin browser requests.
         origin = request.headers.get("origin")
         if origin is not None and not _origin_allowed(origin, _allowed_origins):
             return JSONResponse({"error": "Forbidden: origin not allowed"}, status_code=403)
 
-        # 3. Inbound API-key auth (only enforced when a key is configured).
+        # Inbound API-key auth (only enforced when a key is configured).
         key = None
         if auth_manager.configured:
             key = auth_manager.authenticate(request.headers.get("authorization"))
@@ -295,7 +373,20 @@ class APIAuthMiddleware(BaseHTTPMiddleware):
                     headers={"WWW-Authenticate": 'Bearer realm="blue_team_mcp"'},
                 )
 
-        # 4. Body guard + write scope check (POST only body is cached for downstream).
+        identity = CallerIdentity(
+            principal_hash=key.key_hash.hex() if key is not None else "anonymous",
+            scopes=key.scopes if key is not None else frozenset({READ_SCOPE}),
+            authenticated=key is not None)
+        transport_token = set_transport(HTTP_TRANSPORT)
+        caller_token = set_caller(identity)
+        try:
+            return await self._dispatch_identified(request, call_next, key)
+        finally:
+            reset_caller(caller_token)
+            reset_transport(transport_token)
+
+    async def _dispatch_identified(self, request: Request, call_next, key) -> JSONResponse:
+        # Body guard and write-scope check (POST only; body is cached for downstream).
         if request.method == "POST":
             try:
                 body = await request.body()

@@ -19,6 +19,8 @@ _durations: dict[str, float] = {}   # {tool: total_ms}
 _pipeline_calls: dict[str, int] = {}
 _gate_failures = 0
 _rate_limit_hits = 0
+_digest_chars = 0
+_digest_renders = 0
 _lock = threading.Lock()
 
 
@@ -41,6 +43,18 @@ def record_gate_failure() -> None:
         _gate_failures += 1
 
 
+def record_digest(chars: int) -> None:
+    """Count a rendered context digest and the characters it added to the response.
+
+    Characters, not tokens: no tokenizer is installed and claiming tokens from a
+    character count would be a fabricated measurement.
+    """
+    global _digest_chars, _digest_renders
+    with _lock:
+        _digest_renders += 1
+        _digest_chars += max(0, int(chars))
+
+
 def record_rate_limit_hit() -> None:
     global _rate_limit_hits
     with _lock:
@@ -58,6 +72,7 @@ def snapshot() -> dict:
             },
             "redaction_gate_failures": _gate_failures,
             "rate_limit_hits": _rate_limit_hits,
+            "digest": {"renders": _digest_renders, "chars": _digest_chars},
         }
 
 

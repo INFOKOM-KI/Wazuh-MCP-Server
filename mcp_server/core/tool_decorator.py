@@ -18,6 +18,7 @@ The original function signature is preserved so FastMCP generates the correct to
 """
 from __future__ import annotations
 import functools
+from collections.abc import Mapping
 import inspect
 import json
 import time
@@ -25,7 +26,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 from mcp_server import mcp, CHARACTER_LIMIT
-from mcp_server.core.audit import _audit_log, _truncate_if_needed
+from mcp_server.core import memory_engine
+from mcp_server.core.audit import SECRET_PARAM_KEYS, _audit_log, _truncate_if_needed
 from mcp_server.core.redact import _redact_alert_data
 from mcp_server.core.exceptions import BlueTeamMCPError
 from mcp_server.core.toon import encode_toon
@@ -56,14 +58,20 @@ def full_payload() -> Iterator[None]:
 
 
 def _make_params_dict(params: Any) -> dict:
-    """Extract a safe dict from a Pydantic model or raw dict for audit logging."""
+    """Extract a safe dict from a Pydantic model or raw dict for audit logging.
+
+    Returns ``{}`` rather than propagating: an audit entry must never turn a working
+    tool call into an exception, and a dump that yields a non-dict (or raises while
+    being converted) has no parameter names to log anyway.
+    """
     if params is None:
         return {}
     if isinstance(params, dict):
         return dict(params)
     if hasattr(params, "model_dump"):
         try:
-            return params.model_dump()
+            dumped = params.model_dump()
+            return dict(dumped) if isinstance(dumped, Mapping) else {}
         except Exception:
             pass
     return {}
@@ -76,6 +84,9 @@ def blueteam_tool(
     audit: bool = True,
     truncate: bool = True,
     redact: bool = True,
+    memo: bool = False,
+    required_permission: str = "read",
+    precheck: Callable | None = None,
 ) -> Callable:
     """Register a FastMCP tool with automatic audit, truncation, and error handling.
     Args:
@@ -88,6 +99,13 @@ def blueteam_tool(
             (str/dict/list). This is the uniform security boundary - opt out with
             redact=False only for tools returning attacker-only data that
             _redact_alert_data already keeps visible under protect_victim.
+        memo: If True, serve and store result snapshots through the shared memory
+            engine. Off by default and only meaningful for read-only, deterministic
+            tools that publish a ``ToolOutcome`` with ``cacheable=True``.
+        required_permission: Permission a caller must hold to read a snapshot of this
+            tool. Part of the security partition, never taken from the request.
+        precheck: Optional ``params -> PreOutcome`` deciding eligibility and supplying
+            the window and environment dimensions that enter the fingerprint.
     Returns:
         A decorator that wraps the async function and registers it with FastMCP.
     """
@@ -110,45 +128,79 @@ def blueteam_tool(
             if audit:
                 pd = _make_params_dict(params)
                 _audit_log(name, {k: v for k, v in pd.items()
-                                  if k not in ("api_key", "key")})
+                                  if k not in SECRET_PARAM_KEYS})
 
-            # call. BlueTeamMCPError propagates on purpose: returning it as text
-            # made the MCP client report isError=false, so an upstream failure
-            # looked like a successful call to the LLM. FastMCP converts any
-            # exception that escapes a tool into an isError=true result.
+            # Lookup happens before the tool runs, and a hit returns without it. Any
+            # memory failure leaves `begin.replay` None and the call proceeds.
+            begin = None
+            if memo:
+                begin = await memory_engine.begin(
+                    memory_engine.MemoPolicy(name, required_permission,
+                                             memory_engine.render_class_for(params),
+                                             precheck), params)
+                if begin.replay is not None:
+                    # A replay is output too: it goes through the same ceiling as a
+                    # fresh response. Redaction is not re-applied (the stored body is
+                    # already sanitized and the layers are not idempotent).
+                    replay = begin.replay
+                    if truncate and not _FULL_PAYLOAD.get():
+                        replay_bypass = (
+                            getattr(params, "bypass_character_limit", False)
+                            if params is not None
+                            and hasattr(params, "bypass_character_limit") else False)
+                        replay = _truncate_if_needed(replay, bypass=replay_bypass)
+                    return replay
+
             try:
-                result = await func(*args, **kwargs)
-            except BlueTeamMCPError:
+                # call. BlueTeamMCPError propagates on purpose: returning it as text
+                # made the MCP client report isError=false, so an upstream failure
+                # looked like a successful call to the LLM. FastMCP converts any
+                # exception that escapes a tool into an isError=true result.
+                try:
+                    result = await func(*args, **kwargs)
+                except BlueTeamMCPError:
+                    metrics.record_timing(name, (time.monotonic() - _t0) * 1000)
+                    raise
+
                 metrics.record_timing(name, (time.monotonic() - _t0) * 1000)
-                raise
 
-            metrics.record_timing(name, (time.monotonic() - _t0) * 1000)
+                # post-call: redact (default ON uniform security boundary)
+                if redact:
+                    result = _redact_alert_data(result, params=params)
 
-            # post-call: redact (default ON uniform security boundary)
-            if redact:
-                result = _redact_alert_data(result, params=params)
+                # Store only what the tool declared complete and cacheable, and only
+                # after redaction, so a raw body can never reach the store.
+                if begin is not None and begin.capture is not None:
+                    await memory_engine.commit(begin.capture, result)
 
-            # Opt-in PY TOON: encode only after redaction. A TOON string returned by
-            # the tool is already size-capped; truncating it would corrupt the format.
-            if getattr(params, "response_format", None) == "toon":
+                # Opt-in PY TOON: encode only after redaction. A TOON string returned
+                # by the tool is already size-capped; truncating it corrupts the format.
+                if getattr(params, "response_format", None) == "toon":
+                    if not isinstance(result, str):
+                        limit = (CHARACTER_LIMIT
+                                 if (truncate and not _FULL_PAYLOAD.get()) else None)
+                        result = encode_toon(result, limit=limit)
+                    return result
+
                 if not isinstance(result, str):
-                    limit = CHARACTER_LIMIT if (truncate and not _FULL_PAYLOAD.get()) else None
-                    result = encode_toon(result, limit=limit)
+                    result = json.dumps(result, indent=2, ensure_ascii=False)
+
+                # post-call: truncate (nearly always; in-process callers need it all)
+                if truncate and not _FULL_PAYLOAD.get():
+                    bypass_char = (
+                        getattr(params, "bypass_character_limit", False)
+                        if params is not None and hasattr(params, "bypass_character_limit")
+                        else False
+                    )
+                    result = _truncate_if_needed(result, bypass=bypass_char)
+
                 return result
-
-            if not isinstance(result, str):
-                result = json.dumps(result, indent=2, ensure_ascii=False)
-
-            # post-call: truncate (nearly always; in-process callers need the full body)
-            if truncate and not _FULL_PAYLOAD.get():
-                bypass_char = (
-                    getattr(params, "bypass_character_limit", False)
-                    if params is not None and hasattr(params, "bypass_character_limit")
-                    else False
-                )
-                result = _truncate_if_needed(result, bypass=bypass_char)
-
-            return result
+            finally:
+                # The adapter owns the outcome lifetime: reset here so a tool error, a
+                # cancellation, a failed commit, or an early return all leave the
+                # ContextVar as they found it.
+                if begin is not None and begin.capture is not None:
+                    memory_engine.reset_outcome(begin.capture.outcome_token)
 
         # Preserve the original signature for FastMCP schema generation.
         if _sig is not None:

@@ -345,9 +345,11 @@ def test_widening_runs_at_most_once(tmp_path, monkeypatch):
     calls: list[int] = []
     real = rag_store._search_sync
 
-    def counting(vec, model, k, sources):
+    def counting(vec, model, k, sources, partitions=None, policies=None,
+                 include_analysis=False, analysis_only=False):
         calls.append(k)
-        return real(vec, model, k, sources)
+        return real(vec, model, k, sources, partitions, policies, include_analysis,
+                    analysis_only)
 
     monkeypatch.setattr(rag_store, "_search_sync", counting)
     hits, _ = asyncio.run(rag_store.query("alpha sentence", top_k=50))
@@ -364,9 +366,11 @@ def test_no_widening_when_the_window_is_already_the_ceiling(tmp_path, monkeypatc
     calls: list[int] = []
     real = rag_store._search_sync
 
-    def counting(vec, model, k, sources):
+    def counting(vec, model, k, sources, partitions=None, policies=None,
+                 include_analysis=False, analysis_only=False):
         calls.append(k)
-        return real(vec, model, k, sources)
+        return real(vec, model, k, sources, partitions, policies, include_analysis,
+                    analysis_only)
 
     monkeypatch.setattr(rag_store, "_search_sync", counting)
     asyncio.run(rag_store.query("alpha sentence", top_k=config.rag.max_candidates))

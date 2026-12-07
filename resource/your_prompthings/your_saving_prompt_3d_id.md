@@ -20,6 +20,7 @@ Sebelum memilih tool, kirim pertanyaan asli analis ke `blueteam_prompt_route(pro
 
 
 6. Jika memori aktif, panggil `blueteam_memory_recall(srcip="<ip>")` untuk IP sumber teratas dan sebutkan vonis analis sebelumnya beserta umurnya. Hasil kosong berarti belum ada riwayat, bukan berarti bersih, dan amplop memori bersifat penasihat: ia tidak pernah menimpa apa yang ditunjukkan jendela ini.
+Bila pertanyaan yang sama pernah dianalisis, `blueteam_memory_search(query=..., subject=...)` mengembalikan kesimpulan tersimpan beserta kelas klaim dan jumlah buktinya, dan `blueteam_memory_digest(query=...)` memberi versi ringkas untuk catatan Anda. Keduanya dibatasi pada partisi yang boleh dibaca kunci klien Anda, dan `blueteam_memory_fetch(memref=...)` mengembalikan isi yang sudah disanitasi dari hasil replay, bukan alert aslinya.
 
 **Enrichment IOC penyerang:** untuk indikator yang dianalisis sebagai terkait penyerang, panggil `blueteam_offensive_agency_lookup(indicators=[...], selection_basis=..., evidence_ref=...)` dengan IP sumber/tujuan penyerang, IP C2, CIDR, dan domain penyerang. Jangan kirim setiap srcip atau dstip, IP korban, rentang internal, tujuan normal, domain benign, atau IOC yang tidak terkait. Untuk setiap IP publik yang cocok, panggil `blueteam_offensive_agency_host(ip=..., lookup_reference=...)` dengan referensi dari hasil lookup. Seleksi ini bersifat caller-asserted; jangan menyebutnya terverifikasi analis. Cocok berarti konsol agen terekspos teramati, bukan bukti host menyerang Anda; hasil tidak ditemukan bukan vonis bersih.
 

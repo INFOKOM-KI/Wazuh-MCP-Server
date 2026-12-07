@@ -103,6 +103,10 @@ def main() -> None:
     if args.transport in ("streamable_http", "http"):
         _start_http_transport(args.host, args.port, config.server.log_level if config else "INFO")
     else:
+        # The trusted transport binding for the stdio session. Memory refuses an
+        # execution path that never went through a known entry point.
+        from mcp_server.core.server_auth import STDIO_TRANSPORT, set_transport
+        set_transport(STDIO_TRANSPORT)
         mcp.run(transport="stdio")
 
 

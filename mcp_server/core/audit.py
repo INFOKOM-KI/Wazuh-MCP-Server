@@ -6,6 +6,7 @@ Audit logging, response truncation, markdown escaping, rate limiting, response p
 from __future__ import annotations
 import functools, json, os, time, hashlib, logging, queue, threading, atexit, signal
 from datetime import datetime
+from collections.abc import Mapping
 from typing import Any
 from mcp_server import (CHARACTER_LIMIT, BLUETEAM_AUDIT_LOG, BLUETEAM_ALLOW_UNTRUNCATED,
                         BLUETEAM_RATE_LIMIT, BLUETEAM_FORENSIC_TOKEN)
@@ -13,6 +14,30 @@ from mcp_server.core.redact import _redact_alert_data
 from mcp_server.core import metrics
 
 logger = logging.getLogger("blue_team_mcp.audit")
+
+# Parameter names whose values must never reach the audit trail. One definition,
+# imported by tool_decorator.py: a credential filtered on one path and not the
+# other is a credential in a log file. ``forensic_token`` is an operator secret
+# that unlocks raw output and identity reveal, so it belongs here.
+SECRET_PARAM_KEYS = frozenset({"api_key", "key", "forensic_token"})
+
+
+def _scrub_secret_params(value: Any) -> Any:
+    """Drop SECRET_PARAM_KEYS at every depth, preserving everything else.
+
+    ``_audit_log`` is the serialization boundary for every caller, so the filter
+    belongs here rather than at each call site: a nested mapping is stringified
+    just like a top-level value, and a token inside one is the same token.
+    Returns a copy; the caller's parameters are not mutated.
+    """
+    if isinstance(value, Mapping):
+        return {k: _scrub_secret_params(v) for k, v in value.items()
+                if k not in SECRET_PARAM_KEYS}
+    if isinstance(value, list):
+        return [_scrub_secret_params(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_secret_params(item) for item in value)
+    return value
 
 # _audit_log is called synchronously from every tool handler (a hot path, the
 # 1 god node). Synchronous open().write() per call blocks the event loop on disk
@@ -182,7 +207,7 @@ def _audit_log(tool_name: str, params: dict, result_preview: str = "", *,
             "ts": datetime.utcnow().isoformat() + "Z",
             "tool": tool_name,
             "params": {k: _redact_alert_data(str(v)[:100])
-                        for k, v in params.items() if k not in ("api_key", "key")},
+                        for k, v in _scrub_secret_params(params).items()},
             "result_preview": _redact_alert_data((result_preview or "")[:200]),
             "redaction_bypassed": params.get("bypass_redaction", False),
         }

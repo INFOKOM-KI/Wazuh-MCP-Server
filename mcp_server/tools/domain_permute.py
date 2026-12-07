@@ -29,26 +29,26 @@ def _permute_domain(domain: str, max_variants: int = 100) -> list[str]:
     sld, tld = parts[0], ".".join(parts[1:])
     variants: set[str] = set()
 
-    # 1. Single-character omission
+    # Single-character omission
     for i in range(len(sld)):
         if len(sld) > 1:
             variants.add(sld[:i] + sld[i + 1:] + "." + tld)
-    # 2. Adjacent character swap
+    # Adjacent character swap
     for i in range(len(sld) - 1):
         chars = list(sld)
         chars[i], chars[i + 1] = chars[i + 1], chars[i]
         variants.add("".join(chars) + "." + tld)
-    # 3. Character repetition (fat-finger double press)
+    # Character repetition (fat-finger double press)
     for i in range(len(sld)):
         variants.add(sld[:i + 1] + sld[i] + sld[i + 1:] + "." + tld)
-    # 4. Homoglyph substitution (one char at a time)
+    # Homoglyph substitution (one char at a time)
     for i, ch in enumerate(sld):
         if ch in _HOMOGLYPHS:
             variants.add(sld[:i] + _HOMOGLYPHS[ch] + sld[i + 1:] + "." + tld)
-    # 5. Hyphenation
+    # Hyphenation
     for i in range(1, len(sld)):
         variants.add(sld[:i] + "-" + sld[i:] + "." + tld)
-    # 6. TLD swap
+    # TLD swap
     for t in _TLD_SWAPS:
         if t != tld:
             variants.add(sld + "." + t)
