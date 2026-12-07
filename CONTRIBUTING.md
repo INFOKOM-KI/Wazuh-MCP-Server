@@ -1,6 +1,6 @@
 # Contributing to Wazuh MCP Server
 
-Thank you for your interest in contributing to **Wazuh MCP Server**, a defensive Model Context Protocol (MCP) server for Wazuh SIEM and blue-team security operations. Contributions that improve correctness, security, reliability, performance, documentation, and usability are welcome.
+Thank you for your interest in contributing to **Wazuh MCP Server**, a defensive Model Context Protocol (MCP) server for Wazuh SIEM and blue-team security operations.
 
 ## Table of Contents
 
@@ -176,8 +176,6 @@ When adding or changing an MCP tool:
 
 ### Tests
 
-Tests should be deterministic, focused, and safe to run repeatedly.
-
 - Add a regression test for each bug fix when practical.
 - Prefer mocks, fixtures, and synthetic data over live services, real threat artifacts, or real personal information.
 - Test important boundary conditions and failure paths, not only the happy path.
@@ -266,7 +264,7 @@ Before requesting review, confirm that:
 - [ ] Security controls, read-only defaults, authorization checks, redaction, and audit behavior are preserved.
 - [ ] Known limitations and untested paths are disclosed.
 
-Maintainers may ask for changes, additional tests, or a narrower scope before merging. Please keep review discussions constructive and respond to feedback with the relevant technical context.
+Maintainers may ask for changes, additional tests, or a narrower scope before merging.
 
 ## Reporting security vulnerabilities
 
@@ -279,7 +277,3 @@ If you are uncertain whether information is sensitive, treat it as sensitive and
 ## License
 
 By contributing, you agree that your contributions may be distributed under the project's existing **BSD 3-Clause License**, as identified by the repository's `LICENSE` file. Do not submit code, documentation, or other material that you do not have the right to contribute.
-
----
-
-Thank you for contributing to Wazuh MCP Server.

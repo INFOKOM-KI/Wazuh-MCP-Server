@@ -23,14 +23,14 @@ from mcp_server.tools.report_export import default_report_dir
 
 logger = logging.getLogger("blue_team_mcp.investigation_graph")
 
-# Per-node timeout (seconds), prevents a stuck Indexer call from blocking.
-# the entire workflow indefinitely.
+# Per-node timeout in seconds, so one stuck Indexer call cannot block the
+# whole workflow indefinitely.
 _NODE_TIMEOUT = float(os.environ.get("BLUETEAM_LANGGRAPH_NODE_TIMEOUT", "120"))
 
 # State persistence: BLUETEAM_LANGGRAPH_DB (SQLite file) enables durable
 # checkpointing; empty/unset falls back to InMemorySaver (state lost on restart).
-# AsyncSqliteSaver must be created lazily INSIDE the running event loop (see
-# run_investigation) aiosqlite connections are bound to the loop that created
+# AsyncSqliteSaver must be created lazily inside the running event loop (see
+# run_investigation): aiosqlite connections are bound to the loop that created
 # them, so a module-level checkpointer would die on the first asyncio.run().
 _DB_PATH = os.environ.get("BLUETEAM_LANGGRAPH_DB", "").strip()
 

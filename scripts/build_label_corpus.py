@@ -45,9 +45,9 @@ from mcp_server.core.constants import MITRE_TACTIC_TO_CATEGORY  # noqa: E402
 from mcp_server.label.labeler import MAX_FIELD_CHARS  # noqa: E402
 
 TRAIN_PCT, VAL_PCT = 70, 85
-# Splits are stratified per tactic, not hashed per technique. See assign_splits.
-# attack_data logs are multi-MB event dumps; only the first command line is read.
-MAX_LOG_BYTES = 2 * 1024 * 1024
+# Split assignment is stratified per tactic, not hashed per technique. See
+# assign_splits.
+MAX_LOG_BYTES = 2 * 1024 * 1024  # attack_data dumps are multi-MB; only first cmdline is read
 COMMAND_PATTERNS = (
     re.compile(r'"CommandLine"\s*:\s*"(?P<cmd>(?:[^"\\]|\\.){4,400})"'),
     re.compile(r'<Data Name="CommandLine">(?P<cmd>.{4,400}?)</Data>', re.DOTALL),

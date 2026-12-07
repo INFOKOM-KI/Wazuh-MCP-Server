@@ -1,11 +1,12 @@
 # Installing and Configuring Wazuh MCP Server on Linux
 
-This guide explains how to install **INFOKOM-KI Wazuh MCP Server** on Ubuntu/Debian, configure `config.env`, run it with `systemd`, and test connectivity. The instructions follow `setup.sh`, the configuration, and the `README` in the repository as reviewed when this document was prepared. Because the `main` branch can change, review the scripts again before running them on a production server.
+This guide explains how to install **INFOKOM-KI Wazuh MCP Server** on Ubuntu/Debian, configure `config.env`, run it with `systemd`, and test connectivity. Because the `main` branch can change, review the scripts again before running them on a production server.
 
 - Repository: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server>
 - Installer: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/setup.sh>
 - README/configuration overview: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/README.md>
 - Entry point: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/main.py>
+- Python dependencies: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/requirements.txt>
 
 > **Important:** `WAZUH_INDEXER_URL` and `WAZUH_INDEXER_PASSWORD` must be set for the Indexer configuration to be valid. The Wazuh Manager API is optional. `setup.sh` creates `config.env` with many examples commented out; lines beginning with `#` are inactive. Enable only the options you need, and retain the default security settings wherever possible.
 
@@ -36,7 +37,7 @@ client's approval-dialog support therefore does not change tool behavior.
 - `BLUETEAM_EXTERNAL_ENRICHMENT=false` (default) stops every provider client before
   a DNS lookup: standalone tools, aggregate, curated report, and the provider
   helpers, including GreyNoise Community, which needs no key. An API key alone
-  never authorizes transmission. See `SECURITY.md` §4.1h for the endpoint list.
+  never authorizes transmission.
 - Only indicators with Wazuh provenance are sent: `engine_a`, `verdict`,
   `webshell_check`, or `wazuh_alerts`, together with the evidence keys those
   procedures record. For an IP the aggregate and standalone tools
@@ -191,10 +192,13 @@ sudo nano /opt/blue-team-mcp/config.env
 ### 6.1 Correct format
 
 `config.env` is sourced first by the shell wrapper; `.env` is sourced after
-it and takes precedence. Use shell syntax without `export`:
+it and takes precedence. Both are sourced as shell, and the installer's
+template writes every setting as `export NAME="value"`. Keep the `export`:
+the wrapper re-exports a fixed list of keys, so a setting written without it
+reaches the server only when that key is on the list.
 
 ```bash
-VARIABLE_NAME="value..."
+export VARIABLE_NAME="value"
 ```
 
 Commented lines are inactive. To change an existing example, remove the leading `#` and replace the value. Empty variable values do not automatically make an integration functional.
@@ -503,11 +507,11 @@ The handshake tests only the transport and authentication. It does not prove tha
 
 ## 11. Access the server from another computer
 
-### Option A: HTTPS reverse proxy or VPN (recommended)
+### 11.1 HTTPS reverse proxy or VPN (recommended)
 
 Keep MCP bound to `127.0.0.1:8000`, then terminate TLS at a reverse proxy that supports HTTP streaming and forwards the `Authorization` header. Clients must access the external HTTPS URL on the proxy, not the server's loopback URL. Keep the MCP API key and restrict proxy access through a firewall/VPN.
 
-### Option B: bind to a private interface
+### 11.2 Bind to a private interface
 
 If a reverse proxy/VPN is unavailable, use a specific private IP for `MCP_HOST` or `--host`, for example `10.10.10.20`, rather than `0.0.0.0` when that is not necessary. Make sure the key is set. Restrict the firewall to the analyst workstation's IP, for example:
 
@@ -665,7 +669,7 @@ General cache TTLs:
 
 Set `SANGFOR_BLOCKLIST_URL` and `SANGFOR_BLOCKLIST_TOKEN` only if your organization uses a compatible blocklist service; do not copy the example endpoint as an active value. `SANGFOR_BLOCKLIST_VERIFY_SSL` should be `true`, and the token must be stored as a secret. Provider base URLs usually do not need to be changed. For an internal proxy/mirror, the script provides `GREYNOISE_BASE_URL`, `CROWDSEC_BASE_URL`, `THREATFOX_BASE_URL`, `OTX_BASE_URL`, `URLHAUS_BASE_URL`, `ABUSEIPDB_BASE_URL`, `VIRUSTOTAL_BASE_URL`, `NETRA_BASE_URL`, `RDAP_BASE_URL`, `CRTSH_BASE_URL`, `HUDSONROCK_BASE_URL`, and specific settings such as `ARGUS_BASE_URL`/`SANGFOR_BLOCKLIST_URL`. Change these only if the alternative endpoint is compatible and trusted. `VIRUSTOTAL_BASE_URL` must be HTTPS on port 443, use a hostname listed in `VIRUSTOTAL_ALLOWED_HOSTS`, and end at `/api/v3`; IP literals, userinfo, queries, fragments, and unexpected ports are rejected before transport.
 
-### 13.2a Controlled live VirusTotal validation
+### 13.3 Controlled live VirusTotal validation
 
 The live validator is an operator-run command. It is not an MCP tool, is not
 collected by the unit tests, and never runs automatically. It uses the normal
@@ -721,7 +725,7 @@ Requirements:
 Do not run this procedure without operator approval and an allocated quota
 window. The unit tests use mocks and temporary state only.
 
-### 13.3 MITRE ATT&CK STIX and STIX export
+### 13.4 MITRE ATT&CK STIX and STIX export
 
 MITRE ATT&CK STIX is used for ATT&CK enrichment/knowledge. In general, keep the default URL unless you provide a local mirror:
 
@@ -749,7 +753,7 @@ export BLUETEAM_STIX_MARKINGS_FILE=""
 
 Setting `BLUETEAM_STIX_EGRESS_ENABLED=true` requires a correct organization identity and `BLUETEAM_OWNED_DOMAINS`. Review TLP classification, the fields to be shared, and data-owner approval. Do not enable export outside the perimeter before review.
 
-### 13.4 Audit logs, history, and persistence
+### 13.5 Audit logs, history, and persistence
 
 State paths must be absolute and writable by the service. Example:
 
@@ -779,7 +783,7 @@ TTL units are seconds: `7776000` = 90 days, `604800` = 7 days, and `2592000` = 3
 
 `BLUETEAM_EXPORT_RETENTION_DAYS` controls retention of export artifacts where the relevant feature supports it; the default `0` means no automatic retention is requested through this setting. `BLUETEAM_AUTO_PROMOTE_IPS=false` preserves human review before IPs from high-confidence clusters are automatically registered. Do not change it to `true` without testing and operator approval. Define data-cleanup procedures explicitly.
 
-### 13.5 LangGraph thread persistence and investigation memory
+### 13.6 LangGraph thread persistence and investigation memory
 
 These two options serve different purposes; do not enable them without understanding what data will be persisted.
 
@@ -797,7 +801,7 @@ export BLUETEAM_MEM_TTL="7776000"
 
 Create the database with a parent directory that is writable by the service. `BLUETEAM_MEM_DB` must be an absolute path; validation rejects `BLUETEAM_MEM_ENABLED=true` if the DB path is incorrect. Memory may contain decisions and analyst reasoning, so restrict access, retention, and deletion procedures. In the relevant implementation, `BLUETEAM_MEM_TTL=0` means entries do not expire; do not choose that value without explicit consideration.
 
-### 13.6 Local case RAG and reranker
+### 13.7 Local case RAG and reranker
 
 **Local case RAG is disabled by default.** RAG uses a local SQLite database for cases, confirmed false positives, or playbooks. Its main settings are:
 
@@ -840,7 +844,7 @@ export BLUETEAM_RERANK_NORMALIZE="false"
 
 The default setup downloads and pins the local reranker model. `BLUETEAM_RERANK_MODEL_PATH` is used when you provide a local model snapshot (including `config.json`, `onnx/model.onnx`, and tokenizer files). `BLUETEAM_RERANK_MODEL_SHA256` is the ONNX integrity pin when set. Do not change the model name based only on similar naming; an unknown model will cause startup validation to fail rather than silently falling back.
 
-### 13.7 Clustering, forecasting, and source forecasting
+### 13.8 Clustering, forecasting, and source forecasting
 
 HDBSCAN clustering and some forecasting features are disabled by default, and some require optional installation dependencies. Install them first using the flags in Section 5.3, then enable the corresponding configuration.
 
@@ -910,7 +914,7 @@ export BLUETEAM_SOURCE_EVAL_MIN_TRAIN_OBSERVATIONS="100"
 
 Enabling source forecasting requires an absolute `BLUETEAM_SOURCE_STORE` path and data that meets the configured thresholds. Do not infer an actor's identity from forecasts or statistical correlations alone.
 
-### 13.8 Laya/ONNX/SetFit incident labeling
+### 13.9 Laya/ONNX/SetFit incident labeling
 
 Incident labeling does not become a full model-based labeler simply by setting `BLUETEAM_LAYA_ENABLED=true`. The backend, dependencies, artifacts, paths, and hashes must all match:
 
@@ -933,7 +937,7 @@ export BLUETEAM_LAYA_MAX_CONCURRENCY="1"
 - `BLUETEAM_LAYA_TEMPERATURE` controls probability calibration. The optimal value must be determined from evaluation data, not changed merely to produce more labels.
 - Runtime model downloads are disabled by default. Use curated and verified model artifacts, especially on staging/production servers.
 
-### 13.9 Detection engineering / staging rules
+### 13.10 Detection engineering / staging rules
 
 The following rule directories are intended for **staging**, not the live paths automatically loaded by Wazuh:
 
@@ -948,7 +952,7 @@ export BLUETEAM_SIGMA_CHECK_EXISTING="true"
 
 Recommended workflow: generate → validate → test mappings/overlap → human review → manually promote to the live rules directory through change control. Do not point directly to the live Wazuh directory to bypass review.
 
-### 13.10 Beacon, allowlists, owned domains, and host capture
+### 13.11 Beacon, allowlists, owned domains, and host capture
 
 Additional variables that may be useful:
 
@@ -982,7 +986,7 @@ A thread setting of `2` is a conservative starting point, not a universal benchm
 
 ## 15. Restart, troubleshooting, updates, and backups
 
-### Restart after editing the configuration
+### 15.1 Restart after editing the configuration
 
 ```bash
 sudo bash -n /opt/blue-team-mcp/config.env
@@ -993,7 +997,7 @@ sudo journalctl -u blue-team-mcp -n 100 --no-pager
 
 Not all errors can be detected by `bash -n`. Check application logs for URL/secret validation and dependency errors, but do not publish logs containing sensitive information.
 
-### Troubleshooting
+### 15.2 Troubleshooting
 
 | Symptom | Checks |
 |---|---|
@@ -1010,7 +1014,7 @@ Not all errors can be detected by `bash -n`. Check application logs for URL/secr
 | Service cannot write to an export/store | Make sure the parent directory exists, the service can write to it, and the unit's `ReadWritePaths` includes the location if `systemd` hardening is enabled. |
 | Changes have no effect | Make sure you edited `/opt/blue-team-mcp/config.env`, the file syntax is valid, and the service was restarted; changing only the repository copy is not enough. |
 
-### Update safely
+### 15.3 Update safely
 
 Before updating, back up the configuration file and state data. Run the update from the same clone:
 
@@ -1044,11 +1048,3 @@ The installer mirrors `mcp_server/` rather than merging into it: a module delete
 - [ ] Optional model/ML features are enabled only when dependencies, artifacts, integrity checks, host resources, and evaluations are ready.
 - [ ] The MCP handshake has been tested, and the Wazuh connection has then been tested using a read-only tool. `systemd` status alone does not prove the integration works.
 - [ ] Backup/rollback and update procedures have been defined.
-
-## 17. References
-
-- Repository: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server>
-- README: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/README.md>
-- Setup script: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/setup.sh>
-- Python dependencies: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/requirements.txt>
-- Main entry point: <https://github.com/INFOKOM-KI/Wazuh-MCP-Server/blob/main/main.py>

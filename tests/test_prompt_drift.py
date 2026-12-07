@@ -73,11 +73,14 @@ def _notes(text: str) -> list[str]:
 
 
 def _rules(text: str) -> list[tuple[int, str]]:
-    """Parse the numbered Rules list into [(number, body)]. Stops at the next heading."""
+    """Parse the numbered Rules list into [(number, body)]. Stops at the next heading.
+
+    The Indonesian prompts translate the heading to ``## Aturan``.
+    """
     out: list[tuple[int, str]] = []
     in_rules = False
     for line in text.splitlines():
-        if line.startswith("## Rules"):
+        if line.startswith(("## Rules", "## Aturan")):
             in_rules = True
             continue
         if in_rules and line.startswith("##"):

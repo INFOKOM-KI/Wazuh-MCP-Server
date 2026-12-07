@@ -149,11 +149,10 @@ setfit-model/
 setfit-cache/
 models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/
 
-# Evidence PDFs (blueteam_pdf_extract / blueteam_markitdown_convert /
-# blueteam_document_convert and blueteam_rag_ingest(source="pdf")). Operators drop
-# vendor advisories, IR reports and case exhibits under BLUETEAM_ALLOWED_PATHS, which
-# can point inside the repo. Those are victim-adjacent evidence, not source: keep
-# them out of history. This repo ships no PDF, so a blanket rule costs nothing.
+# Evidence PDFs (blueteam_pdf_extract, blueteam_document_convert, blueteam_rag_ingest
+# with source="pdf"). BLUETEAM_ALLOWED_PATHS can point inside the repo, and whatever
+# lands there is victim-adjacent evidence, not source. The nine vendored playbooks in
+# resource/ir_playbooks/ predate this rule and remain tracked; it governs new files.
 *.pdf
 
 # OS junk

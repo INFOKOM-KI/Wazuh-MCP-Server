@@ -22,8 +22,8 @@ Before you pick tools, send the analyst's own question to `blueteam_prompt_route
 8. For the top 3 flagged IPs, call `blueteam_threat_intel_aggregate(indicator="<ip>")` to confirm the threat context.
 9. Call `blueteam_wazuh_geo_concentration(since="365d", max_buckets=1000, response_format="json")` to find where source activity concentrates: it ranks cities by alerts per source IP. Report the top rows with their alerts, source IPs, ratio and max rule level, then **quote the coverage line**: a high ratio over a handful of resolved alerts does not describe the window, and `(not resolved)` near the top means most of the volume carries no city at all. `truncated=true` means only the highest-volume buckets were ranked, so raise `max_buckets` before treating the ranking as complete. Concentration is a priority signal, not a verdict: one noisy sensor, or one low-severity mail-reject rule, concentrates the same way a hostile host does. Also quote `ranking_population`: `alerts_in_rows` is the ranked subset, not the window, and `unresolved_bucket_included` says whether the `(not resolved)` bucket was ranked.
 
-
 10. If memory is enabled, call `blueteam_memory_recall(srcip="<ip>")` for the top source IPs and name any prior analyst verdict with its age. An empty result means no recorded history, which is not the same as a clean verdict, and the envelope is advisory: it never overrides what this window shows.
+
 When the same question has been analysed before, `blueteam_memory_search(query=..., subject=...)` returns the stored conclusions with their claim class and evidence count, and `blueteam_memory_digest(query=...)` gives the compact version for your notes. Both are limited to the partitions your client's key can read, and `blueteam_memory_fetch(memref=...)` returns the sanitized body a replay handed back, never the original alert.
 
 **Attacker-IOC enrichment:** for the indicators the analysis identifies as attacker-related, call `blueteam_offensive_agency_lookup(indicators=[...], selection_basis=..., evidence_ref=...)` with the attacker source/destination IPs, C2 IPs, CIDRs, and domains. Do not pass every srcip or dstip, victim IPs, internal ranges, normal destinations, benign domains, or unrelated IOCs. For each matched public IP, call `blueteam_offensive_agency_host(ip=..., lookup_reference=...)` with the reference from the lookup result. The selection is caller-asserted; do not describe it as analyst-verified. A match means an exposed agent console was observed, not that the host attacked you; a not-found result is not a clean verdict.
@@ -67,7 +67,6 @@ Your client already exposes every registered tool with its own description and p
 
 > `blueteam_check_webshell(url)` accepts public hosts only; a URL resolving to a private, loopback, link-local, or CGNAT address is rejected. To scan a webshell on your own infrastructure (e.g. `*.go.id` resolving to RFC1918), the operator must add that domain to `ALLOWED_INTERNAL_DOMAINS`. If a URL is rejected as non-public, report it and move on. Do not retry.
 
-
 > RapidAPI budget: 0 of 100 requests armed. Every RapidAPI product shares one account-wide pool, reserved for live incident triage, so this report must not call `blueteam_ioc_search`, `blueteam_ioc_search_bulk`, `blueteam_ip_intel_bulk`, `blueteam_breach_check`: the server refuses them with "Budget closed". Use the quota-free providers instead: `blueteam_threat_intel_aggregate` (CrowdSec, ThreatFox, AlienVault OTX, GreyNoise, AbuseIPDB, VirusTotal), `crowdsec_ip_reputation`, `threatfox_ioc_search`, `argus_ip_lookup`. When `BLUETEAM_EXTERNAL_ENRICHMENT=false`, every provider reports `error_kind="disabled"` and no request is made; report that as "not checked", never as a clean verdict. A refusal is not an outage: report it once and carry on. The same fallback applies when an armed window has expired: the refusal reads "Arm window closed after Nh with N request(s) unspent", a restart does not re-arm that window, and it lifts on the month-rollover date the message names, so treat it as a policy state and use the quota-free providers above.
 
 > Rate limits: Netra and Argus lookups are spaced 30s apart, Sangfor 5s. Enriching N IPs costs N×interval; batch only what the report needs. Netra also runs on a 90s per-request budget (the rest of the server uses 30s) because its multi-source fan-out takes ~34s. If a lookup still times out, or a response names a circuit breaker on a specific host, report that upstream as degraded and move on instead of retrying. If Netra reports `Coverage: partial`, quote the source count and do not call it clean. GreyNoise is cached 15 minutes and paced at one request per second across both its standalone tool and the aggregate; a 404 is no community data (`tags: ["no_data"]`, no risk vote - not a clean verdict) and a 429 stays `rate_limited` with no blind retry.
@@ -98,7 +97,6 @@ label): if two results carry different stamps, say so instead of comparing them.
 A fit covers at most 14 days (`time_window_minutes` ≤ 20160). This report window is
 longer, so fit the most recent 14 days and name the sub-window the clusters describe rather than implying they cover the whole period.
 
-
 ## Step 2: Write the report
 
 Structure it like this:
@@ -122,4 +120,3 @@ Structure it like this:
 7. Write in English.
 
 **Two guards on `wazuh_alert_dsl_query`.** A nested field needs every ancestor wrapper: copy `nested_ancestry` from `blueteam_index_schema` and nest outermost first. An unwrapped reference returns zero documents with no error, and the tool now rejects it. Credential fields (`data.pwd`, `data.aws.requestParameters.masterUserPassword`, `masterUsername`, `data.ms-graph.activationLockBypassCode`, `data.ms-graph.deviceHealthAttestationState.attestationIdentityKey`) cannot be used as a query or aggregation field at all; the tool refuses them before the search, so name a non-credential field instead of retrying with another clause. A `_nested_validation` block whose status is not `enforced` means the result is unverified: never quote `total: 0` from it as evidence of absence.
-

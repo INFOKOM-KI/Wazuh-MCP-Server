@@ -51,11 +51,11 @@ _MODES = ("pdf", "table")
 _OUTPUT_FORMATS = ("markdown", "json", "html", "chunks")
 _ALLOWED_EXT = (".pdf",)
 
-# Marker model/converters are cached process-wide. Keyed by (mode, fmt, pages)
-# because page_range is fixed at converter construction time.
-# module-global lock serializes init + converter build only; concurrent
-# conversions share the artifact dict. Add a conversion mutex if throughput on one
-# host ever matters - CPU inference does not parallelise well anyway.
+# Marker model/converters are cached process-wide, keyed by (mode, fmt, pages)
+# because page_range is fixed at converter construction time. The module-global
+# lock serializes init and converter build only; concurrent conversions share the
+# artifact dict. Add a conversion mutex if throughput on one host ever matters:
+# CPU inference does not parallelise well anyway.
 _ARTIFACT: Any = None
 _CONVERTER_CLASSES: dict[str, Any] = {}
 _CONVERTERS: dict[tuple[str, str, tuple], Any] = {}

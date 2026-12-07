@@ -212,9 +212,8 @@ async def blueteam_wazuh_alert_compare(params: AlertCompareInput) -> str:
     return _truncate_if_needed(_redact_alert_data("\n".join(lines), params=params))
 
 
-# Composable filter specification - any combination of dimensions can be AND'd.
 # Cross-source deduplication patterns (parent-child alert relationships).
-# Each entry: (child_rule_id_regex, parent_rule_field_path_in_nested_alert)
+# Each entry is (child_rule_id_regex, parent_rule_field_path_in_nested_alert).
 # When deduplicate=True, child alerts matching these patterns are subtracted
 # from aggregate counts to prevent double-counting.
 _DEDUP_PATTERNS: list[tuple[str, str]] = list(ACTIVE_RESPONSE_WRAPPER_RULES.items())

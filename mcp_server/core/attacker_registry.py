@@ -322,8 +322,8 @@ def attacker_ioc_source(value: str) -> str | None:
     if entry is not None:
         return str(entry.get("source") or "unknown")
     dom = v.rsplit("@", 1)[-1] if "@" in v else v
-    # Match: exact domain OR exactly one subdomain level (e.g. www.evil.com)
-    # matches evil.com, but subdo.evil.com does not).
+    # Match an exact domain, or exactly one subdomain level: www.evil.com
+    # matches evil.com, but subdo.evil.com does not.
     for d in _ATTACKER_DOMAINS:
         if dom == d or (dom.endswith("." + d) and "." not in dom[:-(len(d) + 1)]):
             entry = _ENTRIES.get(d)
