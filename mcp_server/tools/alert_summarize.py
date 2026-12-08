@@ -4,18 +4,20 @@
 Alert summarization IoC extraction, rule grouping, MITRE mapping, compact digest.
 """
 from __future__ import annotations
-import json, re, math, asyncio, os
+import hashlib, json, re, math, asyncio, os
 from datetime import datetime, timedelta
 from typing import Optional, Literal, Any
 from collections import Counter
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from mcp_server import (mcp, WAZUH_INDEXER_URL, WAZUH_INDEXER_PASSWORD,
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from mcp_server import (mcp, CHARACTER_LIMIT, WAZUH_INDEXER_URL, WAZUH_INDEXER_PASSWORD,
                         _WAZUH_INDEXER_MAX_SIZE, _BYPASS_REDACTION_DESC, _REDACTION_POLICY_DESC, _REVEAL_OWNED_DESC, _REVEAL_IDENTITIES_DESC, _FORENSIC_TOKEN_DESC, _FORENSIC_FULL_OUTPUT_DESC,
                         CROWDSEC_API_KEY_ENV, ARGUS_API_KEY_ENV,
                         ABUSEIPDB_API_KEY, VIRUSTOTAL_API_KEY,
                         GREYNOISE_COMMUNITY_BASE_URL, ABUSEIPDB_BASE_URL,
                         VIRUSTOTAL_BASE_URL, ARGUS_BASE_URL)
+from mcp_server.core import memory_engine
 from mcp_server.core.audit import _audit_log, _truncate_if_needed, _escape_md_table
+from mcp_server.core.config import config
 from mcp_server.core.http_client import ValidPublicIp
 from mcp_server.core.redact import _redact_alert_data
 from mcp_server.core.http_client import _api_call, _get_client
@@ -61,6 +63,13 @@ class AlertSummarizeInput(BaseModel):
         default="markdown",
         description="Output format: 'markdown' (human-readable digest) or 'json'.",
     )
+    refresh: bool = Field(
+        default=False,
+        description="Ignore a stored summary for this exact request and query the "
+                    "Indexer again. Only meaningful when result memory is enabled.")
+    # Resolved once by the memo precheck and reused by the query, so the captured
+    # window and the executed window are the same object, not two clock reads.
+    _resolved_window: Optional[tuple] = PrivateAttr(default=None)
     redaction_policy: Optional[Literal["full", "protect_victim", "raw"]] = Field(
         default=None,
         description=_REDACTION_POLICY_DESC,
@@ -75,6 +84,95 @@ class AlertSummarizeInput(BaseModel):
     )
 
 
+def _memo_precheck(params: "AlertSummarizeInput"):
+    """Resolve the window once, before execution.
+
+    The tool and the capture must agree on the window. Resolving it here and handing
+    the values back through the params means a relative ``since="24h"`` produces one
+    pair of bounds that is both queried and recorded, rather than two bounds a few
+    milliseconds apart.
+    """
+    window = _parse_time_window(params.since, params.until)
+    params._resolved_window = window
+    return memory_engine.PreOutcome(eligible=True, window=window)
+
+
+def _analysis_summary(params: "AlertSummarizeInput", docs: list[dict],
+                      rule_counts: Counter, total_matching: int, since_iso: str,
+                      until_iso: str) -> str:
+    """The factual sentence a later agent reads instead of the whole summary.
+
+    Counts and the rules that fired, nothing inferred: this is what an
+    ``observed_fact`` may assert, and it is deliberately bounded so a digest entry
+    stays small.
+    """
+    top = ", ".join(f"{rid}x{count}" for rid, count in rule_counts.most_common(3))
+    # The subject of an analysis is the IP, but the query may have been narrowed to one
+    # agent. Saying which one keeps a filtered summary from reading as the whole history
+    # of that IP, which is all a later reader would otherwise see.
+    scope = f"agents: {params.agent_name}" if params.agent_name else "agents: all"
+    return (f"{len(docs)} alert(s) for {params.srcip} in {since_iso}..{until_iso}; "
+            f"{scope}; rules: {top or 'none'}; indexer total {total_matching}")
+
+
+def _evidence_locators(hits: list[dict]) -> list[dict]:
+    """Manifest entries for the documents this summary was built from.
+
+    Only what the manifest contract needs: which index, which document, when it was
+    stamped, and a content hash. The ``_source`` itself is never stored here.
+    """
+    namespace = str(getattr(config.memory, "data_namespace", "") or "")
+    locators = []
+    for hit in hits:
+        source = hit.get("_source") or {}
+        canonical = json.dumps(source, sort_keys=True, separators=(",", ":"),
+                               default=str)
+        locators.append({
+            "source": "wazuh-alerts",
+            "data_namespace": namespace,
+            "index_name": str(hit.get("_index") or ""),
+            "doc_id": str(hit.get("_id") or ""),
+            "doc_timestamp": str(source.get("@timestamp") or ""),
+            "doc_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        })
+    return locators
+
+
+def _publish_memory_outcome(params: "AlertSummarizeInput", *, hits: list[dict],
+                            total_matching: int, total_relation: str, body: str,
+                            published, summary: str) -> None:
+    """Declare the capture, and an observed-fact analysis when it is warranted.
+
+    Complete means the manifest can cover every document behind the summary: the
+    indexer's total is exact, it equals the number of documents returned, the body fits
+    the response ceiling, and every locator is populated. A truncated window, an
+    unknown total, or a partial locator set is published as ``partial``, which the
+    engine refuses to store - so a sample is never filed as a complete fact.
+    """
+    locators = _evidence_locators(hits)
+    exact_total = (total_relation == "eq" and total_matching == len(hits))
+    complete = (exact_total and bool(hits) and len(body) <= CHARACTER_LIMIT
+                and all(all(str(locator[field] or "").strip() for field in (
+                    "data_namespace", "index_name", "doc_id", "doc_timestamp",
+                    "doc_sha256")) for locator in locators))
+    outcome = memory_engine.ToolOutcome(
+        completeness="complete" if complete else "partial",
+        cacheable=complete,
+        payload=published,
+        evidence_locators=locators,
+        records_total=total_matching,
+        records_returned=len(hits))
+    if complete and not params.agent_name:
+        # A filtered run is a slice of one agent's alerts. Recording it as the subject's
+        # triage analysis would supersede the all-agent conclusion with a narrower one,
+        # so it is cached (the body still says which agents it covers) but never filed
+        # as the IP's current analysis.
+        outcome.analysis = memory_engine.AnalysisScope(
+            analysis_type="triage", claim_class="observed_fact",
+            subject=f"srcip:{params.srcip}", summary=summary)
+    memory_engine.set_outcome(outcome)
+
+
 @mcp.tool(
     name="blueteam_wazuh_alert_summarize",
     annotations={
@@ -84,6 +182,8 @@ class AlertSummarizeInput(BaseModel):
         "openWorldHint": False,
     },
 )
+@memory_engine.memoized(tool_name="blueteam_wazuh_alert_summarize",
+                        precheck=_memo_precheck, window_in_key=False)
 async def blueteam_wazuh_alert_summarize(params: AlertSummarizeInput) -> str:
     """Summarize Wazuh alerts for a source IP into a compact threat digest.
 
@@ -120,7 +220,12 @@ async def blueteam_wazuh_alert_summarize(params: AlertSummarizeInput) -> str:
             "error": "WAZUH_INDEXER_URL and WAZUH_INDEXER_PASSWORD must be set.",
         }, indent=2)
 
-    since_iso, until_iso = _parse_time_window(params.since, params.until)
+    window = getattr(params, "_resolved_window", None)
+    if window:
+        since_iso, until_iso = window
+    else:
+        # Memoization is off, so no precheck ran; resolve here and now.
+        since_iso, until_iso = _parse_time_window(params.since, params.until)
 
     must_clauses: list[dict] = [
         {"range": {"@timestamp": {"gte": since_iso, "lt": until_iso,
@@ -178,6 +283,8 @@ async def blueteam_wazuh_alert_summarize(params: AlertSummarizeInput) -> str:
             "summary": "No alerts found for this IP in the time window.",
         }
         if params.response_format == "json":
+            # No documents, no manifest, nothing to file as an observed fact; the
+            # capture gate refuses it without an explicit outcome here.
             return json.dumps(result, indent=2)
         note = (f"\n\n**Incomplete window**: {total_matching} matching alert(s) "
                 "were reported by the indexer but no documents were returned. "
@@ -268,7 +375,13 @@ async def blueteam_wazuh_alert_summarize(params: AlertSummarizeInput) -> str:
             "mitre_tactics": sorted(mitre_tactics),
             "unusual_user_agents": unusual_uas,
         }
-        return _truncate_if_needed(json.dumps(result, indent=2, ensure_ascii=False), params=params)
+        body = json.dumps(result, indent=2, ensure_ascii=False)
+        _publish_memory_outcome(
+            params, hits=hits, total_matching=total_matching,
+            total_relation=total_relation, body=body, published=result,
+            summary=_analysis_summary(params, docs, rule_counts, total_matching,
+                                      since_iso, until_iso))
+        return _truncate_if_needed(body, params=params)
 
     # Markdown digest
     lines = [
@@ -340,8 +453,14 @@ async def blueteam_wazuh_alert_summarize(params: AlertSummarizeInput) -> str:
         for ua, n in uas.most_common(3):
             lines.append(f"- ({n}×) `{ua}`")
 
+    body = "\n".join(lines)
+    _publish_memory_outcome(
+        params, hits=hits, total_matching=total_matching,
+        total_relation=total_relation, body=body, published=body,
+        summary=_analysis_summary(params, docs, rule_counts, total_matching,
+                                  since_iso, until_iso))
     return _truncate_if_needed(
-        "\n".join(lines), params=params,
+        body, params=params,
         recovery_hint="Narrow the time window; the same srcip can be searched with "
                       "blueteam_wazuh_indexer_search, whose results carry _id for "
                       "blueteam_wazuh_forensic_window.")

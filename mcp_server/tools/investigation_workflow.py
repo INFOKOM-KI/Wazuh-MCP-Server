@@ -8,6 +8,8 @@ import json, ipaddress
 from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from mcp_server import mcp
+from mcp_server.core.exceptions import BlueTeamMCPError
+from mcp_server.tools.investigation_history import write_refusal
 from mcp_server.core.audit import _audit_log, _truncate_if_needed
 from mcp_server.core.redact import _redact_alert_data
 from mcp_server.agents.investigation_graph import run_investigation
@@ -42,7 +44,9 @@ class InvestigationWorkflowInput(BaseModel):
         description="Directory for the generated report; must sit under BLUETEAM_EXPORT_DIR "
                     "(defaults to it).")
     record_verdict: bool = Field(default=False,
-        description="Record an investigation verdict for srcip (requires srcip + BLUETEAM_INVESTIGATION_HISTORY).")
+        description="Record an investigation verdict for srcip. Requires srcip, "
+                    "BLUETEAM_INVESTIGATION_HISTORY, the authenticated HTTP transport and "
+                    "the wazuh:write scope; the verdict is stored as advisory provenance.")
     verdict_label: Literal["true_positive", "false_positive", "suspicious", "clean", "unknown"] = Field(
         default="suspicious", description="Verdict to record when record_verdict=true.")
     response_format: Literal["markdown", "json"] = Field(
@@ -103,6 +107,17 @@ async def blueteam_investigation_workflow(params: InvestigationWorkflowInput) ->
     _audit_log("blueteam_investigation_workflow",
                {"srcip": params.srcip, "window": params.window,
                 "check_false_positive": params.check_false_positive})
+
+    if params.record_verdict:
+        # The workflow tool is annotated read-only, so the middleware never requires the
+        # write scope on its behalf. The verdict flag reaches the same stores the direct
+        # tool does, so it asks the same question first - and refuses loudly rather than
+        # silently dropping the request.
+        refusal = write_refusal()
+        if refusal:
+            _audit_log("blueteam_investigation_workflow", {"srcip": params.srcip, "record_verdict": True},
+                       detail={"refused": refusal}, phase="refused")
+            raise BlueTeamMCPError(refusal)
     result = await run_investigation(
         alert_text=params.alert_text,
         srcip=params.srcip,

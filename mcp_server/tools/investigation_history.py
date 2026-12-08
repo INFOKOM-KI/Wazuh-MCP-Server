@@ -11,6 +11,9 @@ from collections import Counter
 from pydantic import field_validator, BaseModel, ConfigDict, Field
 from mcp_server import (mcp, _INVESTIGATION_HISTORY_FILE)
 from mcp_server.core.audit import _audit_log, _truncate_if_needed
+from mcp_server.core.exceptions import BlueTeamMCPError
+from mcp_server.core.server_auth import (HTTP_TRANSPORT, WRITE_SCOPE,
+                                         current_transport, memory_identity)
 from mcp_server.core.attacker_registry import register_attacker_ioc
 from mcp_server.core.false_positive_kb import (register_false_positive,
     false_positive_iocs, false_positive_stats, is_false_positive)
@@ -32,10 +35,51 @@ class MarkInvestigatedInput(BaseModel):
         description="Analyst notes (max 1024 chars).")
     case_id: str = Field(default="", max_length=64,
         description="Optional case ID - if set, this verdict is also recorded on that case.")
-    recorded_by: str = Field(default="analyst", max_length=32,
-        description="Who recorded it. The investigation workflow passes 'workflow', which stores "
-                    "the verdict as advisory history; any other value is advisory too, so an "
-                    "unknown caller can never be recorded as an analyst.")
+    recorded_by: str = Field(default="", max_length=32,
+        description="DEPRECATED and ignored. Authorship is derived from the authenticated "
+                    "caller and never from request data: a shared MCP principal is an "
+                    "advisory actor, not a verified analyst. Accepted only so existing "
+                    "clients keep validating.")
+
+
+def write_refusal() -> str:
+    """Why this invocation may not write Investigation Memory, or ``""`` when it may.
+
+    Three rules, all applied before any side effect. They live here so every entry point
+    that can reach the write path asks the same question: the direct tool, and the
+    workflow tools whose ``record_verdict`` flag ends in the same write.
+
+    - stdio is documented as read-only, and no transport check exists on that path, so
+      the write is refused there whether or not ``BLUETEAM_STDIO_PRINCIPAL`` is set. The
+      label states who owns the process; it is not an authorization.
+    - a request with no server-side identity has nobody to attribute a verdict to. The
+      same call also updates the attacker registry, the false-positive KB and the case
+      store, so it fails closed.
+    - the caller must hold ``wazuh:write``. A workflow tool is annotated read-only, so the
+      middleware never asks for that scope on its behalf; without this rule a
+      ``wazuh:read`` key could record verdicts through ``record_verdict`` alone.
+    """
+    if current_transport() != HTTP_TRANSPORT:
+        return ("Investigation Memory writes require the authenticated HTTP transport. "
+                "stdio is read-only: use blueteam_memory_recall to read prior decisions.")
+    identity = memory_identity()
+    if identity is None:
+        return ("Investigation Memory writes require an authenticated caller; this "
+                "request carries no server-side identity.")
+    if WRITE_SCOPE not in identity.scopes:
+        return (f"Investigation Memory writes require the {WRITE_SCOPE!r} scope; this "
+                "credential carries read access only.")
+    return ""
+
+
+def _actor() -> str:
+    """The actor label for an authorized MCP call.
+
+    Derived here, never read from the request. One API key is shared by the SOC team, so
+    the strongest statement a call can support is "an authenticated MCP client recorded
+    this" - which the store files as advisory, not as a verified analyst decision.
+    """
+    return "mcp-principal"
 
 
 @mcp.tool(
@@ -49,7 +93,17 @@ async def blueteam_mark_investigated(params: MarkInvestigatedInput) -> str:
     only tool that writes investigation state - all other tools (curated reports,
     threat cards, beacon detection) are read-only.
 
-    **Required**: BLUETEAM_INVESTIGATION_HISTORY env var set to a writable path.
+    **Required**: BLUETEAM_INVESTIGATION_HISTORY env var set to a writable path, and an
+    authenticated HTTP caller. The stdio transport is read-only and is refused, as is a
+    request with no server-side identity, and it requires the ``wazuh:write`` scope. The
+    refusal happens before any store is touched.
+
+    **Advisory is about authorship, not about effects.** An authorized call still writes
+    the history entry, the Investigation Memory record, the attacker registry on
+    ``true_positive``, the false-positive KB on ``false_positive``, and the case verdict
+    when ``case_id`` is set. What it cannot do is claim that a verified individual analyst
+    decided it: the decision is stored as advisory provenance (``mcp-principal``), and its
+    note stays tainted.
 
     **Worked Examples**
 
@@ -60,6 +114,19 @@ async def blueteam_mark_investigated(params: MarkInvestigatedInput) -> str:
        ``blueteam_mark_investigated(srcip="8.8.8.8", verdict="false_positive", notes="Google DNS - scanner noise")``
     """
     _audit_log("blueteam_mark_investigated", {"srcip": params.srcip, "verdict": params.verdict})
+    refusal = write_refusal()
+    if refusal:
+        # Logged, then refused before any store is touched: history, memory, attacker
+        # registry, false-positive KB and case store all stay untouched.
+        _audit_log("blueteam_mark_investigated",
+                   {"srcip": params.srcip, "verdict": params.verdict},
+                   detail={"refused": refusal}, phase="refused")
+        raise BlueTeamMCPError(refusal)
+    return _record_investigation(params, actor=_actor())
+
+
+def _record_investigation(params: MarkInvestigatedInput, *, actor: str) -> str:
+    """The write path, shared by the MCP tool and the in-process workflow."""
     if params.verdict == "true_positive":
         register_attacker_ioc(  # confirmed attacker - keep IOC unmasked
             params.srcip, source="verdict",
@@ -83,13 +150,24 @@ async def blueteam_mark_investigated(params: MarkInvestigatedInput) -> str:
         return json.dumps({"error": "Failed to write history file.",
                            "detail": f"Check {_INVESTIGATION_HISTORY_FILE} is writable."}, indent=2)
     payload = {"status": "recorded", "entry": entry}
-    memory = _retain_memory(params)
+    memory = _retain_memory(params, actor=actor)
     if memory is not None:
         payload["memory"] = memory
     return json.dumps(payload, indent=2)
 
 
-def _retain_memory(params: MarkInvestigatedInput) -> Optional[dict]:
+async def record_workflow_verdict(params: MarkInvestigatedInput) -> str:
+    """Record the investigation workflow's own verdict.
+
+    Deliberately *not* an MCP tool: it is reachable only from in-process code, so a
+    client cannot use it to bypass the authorization the tool enforces. It is stored
+    with actor ``workflow`` and is therefore always advisory - an automated verdict is
+    never an analyst decision.
+    """
+    return _record_investigation(params, actor="workflow")
+
+
+def _retain_memory(params: MarkInvestigatedInput, *, actor: str) -> Optional[dict]:
     """Retain the verdict as memory, after the history append has succeeded.
 
     None while the store is disabled, so a disabled store leaves this tool's output
@@ -102,7 +180,7 @@ def _retain_memory(params: MarkInvestigatedInput) -> Optional[dict]:
     try:
         return memory_store.record_decision(srcip=params.srcip, verdict=params.verdict,
                                             notes=params.notes, case_id=params.case_id,
-                                            recorded_by=params.recorded_by)
+                                            actor=actor)
     except Exception as e:
         logger.warning("memory retain failed after a recorded verdict: %s", e)
         return {"status": f"unavailable: {e}", "decision": None, "reason": None}

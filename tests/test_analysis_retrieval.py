@@ -242,7 +242,14 @@ def test_pruning_unindexes_and_keeps_the_payload_until_purged(memo_db, rag):
     config.memory.analysis_ttl_seconds = 0
     config.memory.memo_ttl_seconds = 0
     _capture("A")
-    row = _analyses()[0]
+    # By id: analyses_for_subject excludes an expired row by contract, and this test
+    # is about what happens to a row that is already expired.
+    with sqlite3.connect(config.memory.db_path) as conn:
+        analysis_id = conn.execute(
+            "SELECT analysis_id FROM analysis ORDER BY created_gen DESC LIMIT 1"
+        ).fetchone()[0]
+    row = memory_store.get_analysis(analysis_id)
+    assert row is not None, "fixture: nothing was written"
     assert row["content_ref"] in _chunk_sources(rag)
 
     report = asyncio.run(memory_engine.prune_analysis_records())

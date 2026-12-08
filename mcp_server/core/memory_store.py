@@ -187,7 +187,9 @@ def _connect() -> sqlite3.Connection:
     """Open the store, creating the file and schema on first use. Per-call
     connection: sqlite3 connections are bound to the thread that made them."""
     path = _db_path()
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    parent = Path(path).parent
+    if not parent.exists():
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fresh = not os.path.exists(path)
     conn = sqlite3.connect(path, timeout=_LOCK_TIMEOUT)
     conn.row_factory = sqlite3.Row
@@ -602,7 +604,7 @@ def _upsert(unit: dict) -> str:
 
 
 def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str = "",
-                    recorded_by: str = "analyst") -> dict:
+                    actor: str) -> dict:
     """Retain one terminal verdict as memory. Called from
     ``blueteam_mark_investigated`` after the verdict is already recorded, so it
     returns a status instead of raising.
@@ -611,12 +613,16 @@ def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str =
     decision landed, else ``disabled``, ``refused: ...`` or ``unavailable: ...``, and
     each outcome is ``inserted``, ``reaffirmed``, ``capacity`` or ``skipped``.
 
-    Trust comes from ``recorded_by``, never from the note: anything other than
-    ``"analyst"`` is advisory, and a note containing ``AUTO_VERDICT_NOTE`` downgrades
-    even when the caller claims to be an analyst. An advisory decision is a tainted
-    observation and gets no reason unit. The trust class is part of the dedupe key, so
-    an analyst confirming a machine verdict writes a separate authoritative row instead
-    of bumping the advisory one.
+    ``actor`` is **required** and must be derived by the caller from the server-side
+    identity, never from a request field: the store cannot tell a shared API key from a
+    person, so the boundary has to. Only ``"analyst"`` is authoritative; anything else -
+    ``"workflow"`` for the in-process investigation graph, ``"mcp-principal"`` for an
+    authenticated MCP client - is advisory, and the label is stored as ``source`` so a
+    reader can see which kind of actor recorded it. A note containing
+    ``AUTO_VERDICT_NOTE`` downgrades even an explicit analyst. An advisory decision is a
+    tainted observation and gets no reason unit. The trust class is part of the dedupe
+    key, so an analyst confirming a machine verdict writes a separate authoritative row
+    instead of bumping the advisory one.
     """
     if not _enabled():
         return {"status": "disabled", "decision": None, "reason": None}
@@ -628,10 +634,11 @@ def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str =
     except MemoryStoreError as e:
         return {"status": f"refused: {e}", "decision": None, "reason": None}
     body = (notes or "").strip()
-    # Trust comes from the declaration, never from the note, and any value other than
+    # Trust comes from the derived actor, never from the note, and any actor other than
     # "analyst" fails closed. A note containing the workflow marker downgrades too,
     # because the override can only reduce trust while the reverse would promote it.
-    advisory = recorded_by != "analyst" or AUTO_VERDICT_NOTE in body.lower()
+    actor = (actor or "").strip() or "workflow"
+    advisory = actor != "analyst" or AUTO_VERDICT_NOTE in body.lower()
     now = _now_iso()
     decision = {
         "unit_id": "mem_" + uuid.uuid4().hex[:12],
@@ -645,7 +652,7 @@ def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str =
         "first_seen": now,
         "last_seen": now,
         "support_count": 1,
-        "source": "workflow" if advisory else "verdict",
+        "source": actor if advisory else "verdict",
         "provenance": "tool_output" if advisory else "analyst",
         "tainted": advisory,
         "confidence": None,
@@ -654,7 +661,7 @@ def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str =
         "kind": "decision",
         "value": verdict,
         "dedupe_key": _digest("decision", subject, verdict, "verdict-tool",
-                              "workflow" if advisory else "analyst"),
+                              actor if advisory else "analyst"),
     }
     try:
         outcome = _upsert(decision)
@@ -662,12 +669,18 @@ def record_decision(*, srcip: str, verdict: str, notes: str = "", case_id: str =
         logger.warning("memory_store: decision write failed (%s)", e)
         return {"status": f"unavailable: {e}", "decision": None, "reason": None}
     result = {"status": "ok", "decision": outcome, "reason": "skipped"}
-    if not body or advisory:
+    if not body:
         return result
+    # An advisory decision keeps its reasoning. The note is what makes recall useful,
+    # and it is already stored as the most tainted shape the store has - an observation
+    # with ``provenance="tool_output"`` and ``tainted`` set - so keeping it grants no
+    # authority: ``_trust_shape_ok`` refuses to read a reason as a decision, and nothing
+    # security-sensitive consults a reason.
     reason = dict(decision, unit_id="mem_" + uuid.uuid4().hex[:12], type="observation",
                   provenance="tool_output", tainted=True, text=body[:MAX_TEXT_CHARS],
                   kind="reason", value="",
-                  dedupe_key=_digest("reason", subject, _digest("note", body)))
+                  dedupe_key=_digest("reason", subject, actor,
+                                     _digest("note", body)))
     try:
         result["reason"] = _upsert(reason)
     except (sqlite3.Error, MemoryStoreError) as e:
@@ -999,7 +1012,9 @@ def _capture_connect() -> sqlite3.Connection:
     rather than stall a tool call. The caller owns the transaction.
     """
     path = _db_path()
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    parent = Path(path).parent
+    if not parent.exists():
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fresh = not os.path.exists(path)
     busy_ms = int(getattr(getattr(config, "memory", None), "memo_db_busy_ms", 250) or 250)
     conn = sqlite3.connect(path, timeout=max(1, busy_ms) / 1000.0)
@@ -1032,6 +1047,18 @@ def _analysis_ttl() -> int:
     conclusion outlives the tool result that produced it."""
     return int(getattr(getattr(config, "memory", None), "analysis_ttl_seconds",
                        7776000))
+
+
+def _max_memo_rows() -> int:
+    """Per-partition admission limit for stored snapshots.
+
+    Admission, not eviction: at the limit a new capture is refused and nothing is
+    deleted. A cache that deletes evidence to make room is worse than one that stops
+    growing. Expired rows are not counted - readers cannot see them already, so
+    counting them would let a stale file close the cache until an operator prunes.
+    """
+    memory = getattr(config, "memory", None)
+    return max(1, int(getattr(memory, "memo_max_rows", 2000) or 2000))
 
 
 def allocate_capture_gen() -> int:
@@ -1133,6 +1160,21 @@ def record_capture(*, capture_gen: int, memo_key: str, security_partition: str,
     try:
         conn = _capture_connect()
         conn.execute("BEGIN IMMEDIATE")
+
+        # Admission control. The count and the insert share one write transaction,
+        # which is what makes the limit hold across processes: BEGIN IMMEDIATE takes
+        # the write lock before the count, so two writers cannot both see the last
+        # free slot. An already-stored capture is exempt, so a retry stays idempotent.
+        if conn.execute("SELECT 1 FROM memory_ref WHERE memref = ?",
+                        (memref,)).fetchone() is None:
+            cap = _max_memo_rows()
+            live = int(conn.execute(
+                "SELECT COUNT(*) FROM memory_ref WHERE security_partition = ? "
+                "AND expires_at > ?", (security_partition, now)).fetchone()[0])
+            if live >= cap:
+                conn.rollback()
+                return {"status": "capacity", "capture_gen": capture_gen,
+                        "cap": cap, "live": live}
 
         # Payload: content-addressed, integrity-checked against its own id.
         prior = conn.execute("SELECT content_sha256 FROM payload WHERE payload_id = ?",
@@ -1794,7 +1836,14 @@ def evidence_for_analysis(analysis_id: str) -> list[dict]:
 
 def analyses_for_subject(subject: str, security_partition: str,
                          limit: int = 20) -> list[dict]:
-    """Revisions for one subject and partition, newest capture first."""
+    """Current revisions for one subject and partition, newest capture first.
+
+    Both lifecycles are applied here rather than by the caller: a soft-deleted row is
+    gone and an expired row is already invisible to every other reader, so returning
+    either would make retrieval disagree with the rest of the store. Superseded
+    revisions are kept: this is the revision history, and the retrieval layer decides
+    which revision is current.
+    """
     if not _memo_enabled() or not subject or not security_partition:
         return []
     bounded = max(1, min(int(limit or 20), 100))
@@ -1802,8 +1851,9 @@ def analyses_for_subject(subject: str, security_partition: str,
         with _store() as conn:
             rows = conn.execute(
                 "SELECT * FROM analysis WHERE subject = ? AND security_partition = ? "
-                "AND deleted_at = '' ORDER BY created_gen DESC LIMIT ?",
-                (subject, security_partition, bounded)).fetchall()
+                "AND deleted_at = '' AND expires_at > ? "
+                "ORDER BY created_gen DESC LIMIT ?",
+                (subject, security_partition, now_iso(), bounded)).fetchall()
     except (sqlite3.Error, MemoryStoreError) as e:
         logger.warning("memory_store: analysis history failed (%s)", e)
         return []

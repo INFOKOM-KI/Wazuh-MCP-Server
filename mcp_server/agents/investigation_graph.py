@@ -595,11 +595,15 @@ async def verdict_step(state: InvestigationState) -> dict:
     srcip = state.get("srcip")
     if not state.get("record_verdict") or not srcip:
         return {"steps": ["verdict: skipped"]}
-    from mcp_server.tools.investigation_history import blueteam_mark_investigated, MarkInvestigatedInput
+    # The internal entry point, not the MCP tool: the tool refuses anything that did not
+    # arrive as an authenticated HTTP request, and an automated verdict must never be
+    # filed as an analyst decision.
+    from mcp_server.tools.investigation_history import (MarkInvestigatedInput,
+                                                        record_workflow_verdict)
     try:
-        out = await blueteam_mark_investigated(MarkInvestigatedInput(
+        out = await record_workflow_verdict(MarkInvestigatedInput(
             srcip=srcip, verdict=state.get("verdict_label", "suspicious"),
-            notes="auto investigation workflow", recorded_by="workflow"))
+            notes="auto investigation workflow"))
         payload = _as_json(out)
         if payload.get("error"):
             return {"errors": [f"verdict: {payload['error']}"], "steps": ["verdict: degraded"]}

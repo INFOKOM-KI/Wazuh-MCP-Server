@@ -138,7 +138,6 @@ _WAZUH_LOG_TAG = {
     "integrations": "wazuh-integratord",
 }
 
-# Wazuh alerts local file path
 _WAZUH_ALERTS_PATH = "/var/ossec/logs/alerts/alerts.json"
 _WAZUH_ALERTS_MAX_LINES = 2000
 

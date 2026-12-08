@@ -42,7 +42,7 @@ def _run_writers(calls: list[dict]) -> list[dict]:
     def worker(kwargs: dict) -> None:
         barrier.wait()
         try:
-            results.append(memory_store.record_decision(**kwargs))
+            results.append(memory_store.record_decision(**kwargs, actor="analyst"))
         except Exception as e:  # a raised exception is a failure of the contract
             results.append({"status": f"raised: {type(e).__name__}: {e}"})
 
@@ -99,13 +99,13 @@ def test_capacity_refusal_does_not_touch_another_subject(tmp_path):
     other = "srcip:203.0.113.205"
     for index in range(CAP):
         memory_store.record_decision(srcip="203.0.113.204", verdict="suspicious",
-                                     notes=f"fill {index}")
+                                     notes=f"fill {index}", actor="analyst")
     assert _rows(full) == CAP
     refused = memory_store.record_decision(srcip="203.0.113.204", verdict="suspicious",
-                                           notes="one more")
+                                           notes="one more", actor="analyst")
     assert refused["reason"] == "capacity"
     accepted = memory_store.record_decision(srcip="203.0.113.205", verdict="true_positive",
-                                            notes="unrelated subject")
+                                            notes="unrelated subject", actor="analyst")
     assert accepted["decision"] == "inserted" and accepted["reason"] == "inserted"
     assert _rows(other) == 2
     assert _rows(full) == CAP
@@ -120,7 +120,7 @@ def test_lock_contention_degrades_instead_of_raising(tmp_path, monkeypatch):
     try:
         blocker.execute("BEGIN IMMEDIATE")
         result = memory_store.record_decision(srcip="203.0.113.207", verdict="false_positive",
-                                              notes="blocked by a held write lock")
+                                              notes="blocked by a held write lock", actor="analyst")
     finally:
         blocker.rollback()
         blocker.close()
@@ -133,18 +133,18 @@ def test_reaffirm_at_cap_is_allowed_and_new_rows_are_refused():
     subject = "srcip:203.0.113.203"
     for index in range(CAP):
         memory_store.record_decision(srcip="203.0.113.203", verdict="suspicious",
-                                     notes=f"fill {index}")
+                                     notes=f"fill {index}", actor="analyst")
     # The decision row and its reasons share the cap, so the last note is refused.
     assert _rows(subject) == CAP
 
     reaffirm = memory_store.record_decision(srcip="203.0.113.203", verdict="suspicious",
-                                            notes="fill 0")
+                                            notes="fill 0", actor="analyst")
     assert reaffirm["decision"] == "reaffirmed"
     assert reaffirm["reason"] == "reaffirmed"
     assert _rows(subject) == CAP
 
     refused = memory_store.record_decision(srcip="203.0.113.203", verdict="suspicious",
-                                           notes="a brand new reason")
+                                           notes="a brand new reason", actor="analyst")
     assert refused["decision"] == "reaffirmed"
     assert refused["reason"] == "capacity"
     assert _rows(subject) == CAP

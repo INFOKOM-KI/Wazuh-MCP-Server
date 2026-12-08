@@ -69,9 +69,10 @@ def seed(rows: list[dict]) -> None:
                 if unit["kind"] == "reason" and unit["text"] == row["notes"]:
                     memory_store.invalidate_unit(unit["unit_id"], reason="fixture withdrawal")
         else:
-            memory_store.record_decision(srcip=row["srcip"], verdict=row["verdict"],
-                                         notes=row.get("notes", ""),
-                                         recorded_by=row.get("recorded_by", "analyst"))
+            memory_store.record_decision(
+                srcip=row["srcip"], verdict=row["verdict"], notes=row.get("notes", ""),
+                actor="analyst" if row.get("recorded_by", "analyst") == "analyst"
+                else "workflow")
     memory_store.prune_memory()
 
 

@@ -21,10 +21,23 @@ from datetime import datetime, timedelta, timezone
 import pathlib
 import pytest
 from mcp_server.agents import investigation_graph as ig
-from mcp_server.core import memory_store
+from mcp_server.core import memory_store, server_auth
 from mcp_server.core.config import MemoryConfig, config
 from mcp_server.core.exceptions import ConfigurationError
+from mcp_server.core.server_auth import READ_SCOPE, WRITE_SCOPE, CallerIdentity
 from mcp_server.tools import investigation_history as ih
+
+
+@pytest.fixture
+def http_caller():
+    """The write path requires an authenticated HTTP caller; these tests exercise it."""
+    transport = server_auth.set_transport(server_auth.HTTP_TRANSPORT)
+    token = server_auth.set_caller(
+        CallerIdentity("principal-a", frozenset({READ_SCOPE, WRITE_SCOPE}),
+                       authenticated=True))
+    yield
+    server_auth.reset_caller(token)
+    server_auth.reset_transport(transport)
 
 
 @pytest.fixture(autouse=True)
@@ -222,9 +235,9 @@ def _refuse_socket(*args, **kwargs):
 def test_record_decision_inserted_then_reaffirmed(tmp_path):
     _enable(tmp_path)
     first = memory_store.record_decision(srcip="203.0.113.61", verdict="false_positive",
-                                         notes="CrowdSec noise")
+                                         notes="CrowdSec noise", actor="analyst")
     again = memory_store.record_decision(srcip="203.0.113.61", verdict="false_positive",
-                                         notes="CrowdSec noise")
+                                         notes="CrowdSec noise", actor="analyst")
     assert (first["decision"], first["reason"]) == ("inserted", "inserted")
     assert (again["decision"], again["reason"]) == ("reaffirmed", "reaffirmed")
     units, _ = memory_store.units_for_subject("srcip:203.0.113.61", include_invalidated=True)
@@ -234,29 +247,31 @@ def test_record_decision_inserted_then_reaffirmed(tmp_path):
 
 def test_changed_verdict_is_a_new_decision(tmp_path):
     _enable(tmp_path)
-    memory_store.record_decision(srcip="203.0.113.62", verdict="false_positive", notes="noise")
+    memory_store.record_decision(srcip="203.0.113.62", verdict="false_positive", notes="noise", actor="analyst")
     changed = memory_store.record_decision(srcip="203.0.113.62", verdict="true_positive",
-                                           notes="beaconing")
+                                           notes="beaconing", actor="analyst")
     assert changed["decision"] == "inserted"
     envelope = memory_store.recall_subject("srcip:203.0.113.62")
     assert sorted(d["verdict"] for d in envelope["decisions"]) == ["false_positive", "true_positive"]
     assert all(d["support_count"] == 1 for d in envelope["decisions"])
 
 
-def test_auto_verdict_is_advisory_and_writes_no_reason(tmp_path):
+def test_auto_verdict_is_advisory_and_keeps_a_tainted_reason(tmp_path):
     _enable(tmp_path)
     result = memory_store.record_decision(srcip="203.0.113.63", verdict="suspicious",
-                                          notes=memory_store.AUTO_VERDICT_NOTE)
-    assert result["reason"] == "skipped"
+                                          notes=memory_store.AUTO_VERDICT_NOTE,
+                                          actor="workflow")
+    assert result["reason"] == "inserted"
     envelope = memory_store.recall_subject("srcip:203.0.113.63")
-    assert envelope["recent_reasons"] == []
     assert envelope["decisions"][0]["advisory"] is True
     assert envelope["decisions"][0]["recorded_by"] == "workflow"
+    reason = memory_store.get_unit(envelope["recent_reasons"][0]["unit_id"])
+    assert reason["tainted"] is True and reason["source"] == "workflow"
 
 
 def test_unknown_verdict_is_refused(tmp_path):
     _enable(tmp_path)
-    result = memory_store.record_decision(srcip="203.0.113.64", verdict="maybe")
+    result = memory_store.record_decision(srcip="203.0.113.64", verdict="maybe", actor="analyst")
     assert result["status"].startswith("refused:")
     assert memory_store.memory_stats()["units"] == 0
 
@@ -264,7 +279,7 @@ def test_unknown_verdict_is_refused(tmp_path):
 def test_decision_text_never_carries_analyst_notes(tmp_path):
     _enable(tmp_path)
     memory_store.record_decision(srcip="203.0.113.65", verdict="false_positive",
-                                 notes="victim 10.1.2.3 clicked a link")
+                                 notes="victim 10.1.2.3 clicked a link", actor="analyst")
     decision = memory_store.recall_subject("srcip:203.0.113.65")["decisions"][0]
     unit = memory_store.get_unit(decision["unit_id"])
     assert "10.1.2.3" not in unit["text"]
@@ -275,7 +290,7 @@ def test_reaffirm_cannot_upgrade_a_unit(tmp_path):
     """The upsert may only move last_seen and support_count, so a forged dedupe key
     cannot promote a tainted reason to an authoritative decision."""
     _enable(tmp_path)
-    memory_store.record_decision(srcip="203.0.113.66", verdict="false_positive", notes="noise")
+    memory_store.record_decision(srcip="203.0.113.66", verdict="false_positive", notes="noise", actor="analyst")
     reason = [unit for unit in memory_store.units_for_subject("srcip:203.0.113.66")[0]
               if unit["kind"] == "reason"][0]
     forged = dict(reason, unit_id="mem_forged", type="world", provenance="analyst",
@@ -296,8 +311,8 @@ def test_recall_clamps_the_limit_and_stays_on_subject(tmp_path):
     _enable(tmp_path)
     for index in range(25):
         memory_store.record_decision(srcip="203.0.113.67", verdict="suspicious",
-                                     notes=f"note {index}")
-    memory_store.record_decision(srcip="203.0.113.68", verdict="true_positive", notes="other")
+                                     notes=f"note {index}", actor="analyst")
+    memory_store.record_decision(srcip="203.0.113.68", verdict="true_positive", notes="other", actor="analyst")
     envelope = memory_store.recall_subject("srcip:203.0.113.67", limit=999)
     assert len(envelope["decisions"]) == 1
     assert len(envelope["recent_reasons"]) == memory_store.RECALL_MAX_LIMIT
@@ -306,7 +321,7 @@ def test_recall_clamps_the_limit_and_stays_on_subject(tmp_path):
 
 def test_forged_row_is_not_returned_as_a_decision(tmp_path):
     path = _enable(tmp_path)
-    memory_store.record_decision(srcip="203.0.113.69", verdict="false_positive", notes="noise")
+    memory_store.record_decision(srcip="203.0.113.69", verdict="false_positive", notes="noise", actor="analyst")
     conn = sqlite3.connect(path)
     for unit_id, provenance, tainted in (("mem_forged_a", "tool_output", 1),
                                          ("mem_forged_b", "analyst", 1)):
@@ -325,7 +340,7 @@ def test_forged_row_is_not_returned_as_a_decision(tmp_path):
     assert all(not d["unit_id"].startswith("mem_forged") for d in envelope["decisions"])
 
 
-def test_retain_runs_only_after_the_history_write(tmp_path, monkeypatch):
+def test_retain_runs_only_after_the_history_write(tmp_path, monkeypatch, http_caller):
     _enable(tmp_path)
     monkeypatch.setattr(ih, "_INVESTIGATION_HISTORY_FILE", str(tmp_path / "history.jsonl"))
     order: list[str] = []
@@ -347,7 +362,7 @@ def test_retain_runs_only_after_the_history_write(tmp_path, monkeypatch):
     assert payload["memory"]["status"] == "ok"
 
 
-def test_no_memory_when_the_history_write_fails(tmp_path, monkeypatch):
+def test_no_memory_when_the_history_write_fails(tmp_path, monkeypatch, http_caller):
     _enable(tmp_path)
     monkeypatch.setattr(ih, "_INVESTIGATION_HISTORY_FILE", str(tmp_path / "history.jsonl"))
     monkeypatch.setattr(ih, "_append_history", lambda entry: False)
@@ -357,7 +372,7 @@ def test_no_memory_when_the_history_write_fails(tmp_path, monkeypatch):
     assert memory_store.memory_stats()["units"] == 0
 
 
-def test_retain_failure_keeps_the_recorded_verdict(tmp_path, monkeypatch):
+def test_retain_failure_keeps_the_recorded_verdict(tmp_path, monkeypatch, http_caller):
     _enable(tmp_path)
     monkeypatch.setattr(ih, "_INVESTIGATION_HISTORY_FILE", str(tmp_path / "history.jsonl"))
     monkeypatch.setattr(ih, "_append_history", lambda entry: True)
@@ -419,7 +434,7 @@ def test_read_guard_drops_inconsistent_rows(tmp_path, overrides):
 def test_unique_index_survives_reopen(tmp_path):
     """The dedupe constraint has to outlive the connection that created it."""
     _enable(tmp_path)
-    memory_store.record_decision(srcip="203.0.113.91", verdict="true_positive", notes="confirmed")
+    memory_store.record_decision(srcip="203.0.113.91", verdict="true_positive", notes="confirmed", actor="analyst")
     with memory_store._store() as conn:
         key = conn.execute("SELECT dedupe_key FROM units WHERE kind = 'decision'").fetchone()[0]
         index = conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' "
@@ -442,14 +457,14 @@ def test_trust_class_separates_machine_and_analyst_decisions(tmp_path):
     _enable(tmp_path)
     machine = memory_store.record_decision(srcip="203.0.113.80", verdict="suspicious",
                                            notes=memory_store.AUTO_VERDICT_NOTE,
-                                           recorded_by="workflow")
+                                           actor="workflow")
     analyst = memory_store.record_decision(srcip="203.0.113.80", verdict="suspicious",
-                                           notes="analyst agrees after review")
+                                           notes="analyst agrees after review", actor="analyst")
     assert (machine["decision"], analyst["decision"]) == ("inserted", "inserted")
     envelope = memory_store.recall_subject("srcip:203.0.113.80")
     assert sorted(d["advisory"] for d in envelope["decisions"]) == [False, True]
     again = memory_store.record_decision(srcip="203.0.113.80", verdict="suspicious",
-                                         notes="analyst agrees after review")
+                                         notes="analyst agrees after review", actor="analyst")
     assert again["decision"] == "reaffirmed"
     twice = memory_store.recall_subject("srcip:203.0.113.80")
     assert sorted(d["support_count"] for d in twice["decisions"] if not d["advisory"]) == [2]
@@ -488,7 +503,7 @@ def test_decision_with_an_unknown_verdict_is_dropped(tmp_path):
 
 def test_schema_creation_is_idempotent_and_reopen_keeps_the_fields(tmp_path):
     _enable(tmp_path)
-    memory_store.record_decision(srcip="203.0.113.83", verdict="true_positive", notes="confirmed")
+    memory_store.record_decision(srcip="203.0.113.83", verdict="true_positive", notes="confirmed", actor="analyst")
     with memory_store._store() as conn:
         memory_store._ensure_schema(conn)
         memory_store._ensure_schema(conn)

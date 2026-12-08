@@ -89,7 +89,6 @@ async def blueteam_wazuh_get_rules(params: WazuhRulesInput) -> str:
     )
 
 
-# blueteam_wazuh_get_decoders
 class WazuhDecodersInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     decoder_name: Optional[str] = Field(default=None, max_length=64)
@@ -123,7 +122,6 @@ async def blueteam_wazuh_get_decoders(params: WazuhDecodersInput) -> str:
     )
 
 
-# blueteam_wazuh_get_groups
 class WazuhGroupsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     group_name: Optional[str] = Field(default=None, max_length=64)
@@ -156,7 +154,6 @@ async def blueteam_wazuh_get_groups(params: WazuhGroupsInput) -> str:
     )
 
 
-# blueteam_wazuh_get_security_events
 class WazuhSecurityEventsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     search: Optional[str] = Field(default=None, max_length=128)
@@ -189,7 +186,6 @@ async def blueteam_wazuh_get_security_events(params: WazuhSecurityEventsInput) -
     )
 
 
-# blueteam_wazuh_get_cluster_nodes
 class WazuhClusterNodesInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     response_format: Literal["markdown", "json"] = Field(default="markdown")
@@ -299,7 +295,6 @@ async def blueteam_wazuh_agents(params: WazuhAgentsInput) -> str:
     }, indent=2)
 
 
-# blueteam_wazuh_agents_summary
 class WazuhAgentsSummaryInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     bypass_redaction: bool = Field(default=False, description="When true, skip PII/credential redaction")
@@ -316,7 +311,6 @@ async def blueteam_wazuh_agents_summary(params: WazuhAgentsSummaryInput) -> str:
     return json.dumps(data.get("data", data), indent=2)
 
 
-# blueteam_wazuh_manager_logs
 class WazuhManagerLogsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     log_type: str = Field(default="alerts", description="One of: alerts, ossec, cluster, auth, monitoring")

@@ -13,8 +13,12 @@ import re
 import ipaddress
 import math
 import logging
+import pathlib
+import sqlite3
+import stat
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import quote
 from mcp_server.core.exceptions import ConfigurationError
 from mcp_server.core.url_policy import validate_https_base_url
 
@@ -863,6 +867,51 @@ class RAGConfig:
 # deployment variable is loud at startup instead of producing a second partition.
 _IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_PROBE_PREFIX = ".blue-team-mem-probe"
+
+
+def _mkdir_private(directory: pathlib.Path) -> None:
+    """Create ``directory`` and every missing ancestor with mode 0700.
+
+    ``Path.mkdir(parents=True)`` applies its mode to the leaf only, so a missing
+    ``.../blue-team-mcp`` under a missing parent would leave that parent at the
+    process umask. Each level is created explicitly instead.
+    """
+    missing: list[pathlib.Path] = []
+    cursor = directory
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for level in reversed(missing):
+        os.mkdir(level, 0o700)
+
+
+def _probe_writable(directory: pathlib.Path) -> None:
+    """Prove ``directory`` accepts a file, then remove the probe.
+
+    A permission bit is not evidence: the effective uid may lack write access, or the
+    filesystem may be read-only. The probe is uniquely named, created 0600, and
+    unlinked on every path including failure. It is never the database.
+    """
+    import secrets
+    probe = directory / f"{_PROBE_PREFIX}-{os.getpid()}-{secrets.token_hex(4)}"
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as exc:
+        raise ConfigurationError(
+            f"Memory store directory {directory} is not writable by this process "
+            f"({exc.strerror}). Give the service user write access to it, or point "
+            "BLUETEAM_MEM_DB at a directory that user owns."
+        ) from exc
+    os.close(fd)
+    try:
+        os.unlink(probe)
+    except OSError:
+        logger.warning("Memory store probe file %s could not be removed", probe)
+
 
 @dataclass
 class MemoryConfig:
@@ -958,6 +1007,17 @@ class MemoryConfig:
                 )
         if self.memo_ttl_seconds < 0:
             raise ConfigurationError("BLUETEAM_MEMO_TTL_SECONDS must be >= 0")
+        if self.memo_enabled and self.memo_ttl_seconds == 0:
+            # A zero snapshot TTL writes rows whose expires_at equals their created_at,
+            # so every read rejects them: the cache stores and can never serve. That is
+            # indistinguishable from a broken cache, so it fails at boot instead.
+            # ANALYSIS_TTL_SECONDS=0 keeps its different, documented meaning.
+            raise ConfigurationError(
+                "BLUETEAM_MEMO_TTL_SECONDS=0 writes snapshot rows that are already "
+                "expired, so result memory could never serve a replay. Set it to a "
+                "positive number of seconds, or leave BLUETEAM_MEMO_ENABLED=false to "
+                "keep result caching off."
+            )
         if self.analysis_ttl_seconds < 0:
             raise ConfigurationError(
                 "BLUETEAM_ANALYSIS_TTL_SECONDS must be >= 0 (0 writes an analysis "
@@ -973,6 +1033,158 @@ class MemoryConfig:
             )
         if not 1 <= self.memo_db_busy_ms <= 60000:
             raise ConfigurationError("BLUETEAM_MEMO_DB_BUSY_MS must be 1 <= n <= 60000")
+
+    def filesystem_check(self) -> None:
+        """Prove the configured store is usable, without touching an existing database.
+
+        Called once at startup, after ``validate()``. Value validation cannot see a
+        read-only directory, a database owned by another user, or a file that is not a
+        database at all; without this check those surface long after boot as a per-call
+        ``unavailable: ...`` status, which reads like a memory bug rather than a
+        deployment mistake.
+
+        Creating happens only for a path that does not exist yet and only while a
+        switch is on: every new directory is 0700 and the new database is 0600. An
+        existing file is opened read-only and left exactly as found - never chmodded,
+        chowned, replaced, initialised, checkpointed or deleted. An unsafe state raises
+        ``ConfigurationError`` naming the remedy instead.
+        """
+        if not self.db_path:
+            return
+        path = pathlib.Path(self.db_path)
+        if path.is_symlink():
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is a symlink. Point it at the database file "
+                "itself, so the path cannot be swapped between validation and use."
+            )
+        if path.exists() and path.is_dir():
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is a directory. It must name the database file."
+            )
+        if path.exists() and not path.is_file():
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is not a regular file."
+            )
+        if not (self.enabled or self.memo_enabled):
+            # Configured but switched off: check the shape of the path, provision nothing.
+            return
+
+        parent = path.parent
+        if not parent.exists():
+            try:
+                _mkdir_private(parent)
+            except OSError as exc:
+                raise ConfigurationError(
+                    f"Cannot create memory store directory {parent} ({exc.strerror}). "
+                    "Create it as the service user with mode 0700, then restart."
+                ) from exc
+            logger.info("Created memory store directory %s (mode 0700)", parent)
+        elif not parent.is_dir():
+            raise ConfigurationError(
+                f"Memory store parent {parent} is not a directory."
+            )
+        _probe_writable(parent)
+
+        if path.exists():
+            self._check_existing_database(path)
+        else:
+            self._create_database(path)
+
+    def _check_existing_database(self, path: pathlib.Path) -> None:
+        """Refuse an unusable database and never repair it."""
+        info = path.stat()
+        if info.st_size == 0:
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} exists but is 0 bytes, so it is not a database. "
+                "Remove the file if it is leftover, or point BLUETEAM_MEM_DB at the real "
+                "database. It is never initialised in place."
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is mode {mode:04o}: readable or writable beyond "
+                f"its owner. Memory holds investigation history. Run `chmod 600 {path}` "
+                "and restart; the server does not change the mode itself."
+            )
+        if info.st_uid != os.geteuid():
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is owned by uid {info.st_uid}, not this process "
+                f"(uid {os.geteuid()}). Run `chown {os.geteuid()} {path}` and restart, or "
+                "start the server as the user that owns it."
+            )
+        with path.open("rb") as handle:
+            header = handle.read(len(_SQLITE_MAGIC))
+        if header != _SQLITE_MAGIC:
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is not a SQLite database. Point the variable at "
+                "the database file, or move this file aside; it is never overwritten."
+            )
+
+        wal = pathlib.Path(f"{path}-wal")
+        shm = pathlib.Path(f"{path}-shm")
+        if wal.exists() or shm.exists():
+            # Normal for a WAL database. The check reads nothing from them and never
+            # checkpoints, so they are left exactly as found.
+            logger.info("Memory store %s has a WAL pair; leaving it in place", path.name)
+        # immutable=1, not mode=ro: a read-only open of a WAL database still writes read
+        # marks into -shm, and creates -wal/-shm when they are absent. Both mutate
+        # database sidecars, which this check exists to avoid. An immutable open takes no
+        # locks and touches nothing; page 1 is all a readiness check needs.
+        uri = f"file:{quote(str(path))}?immutable=1"
+        try:
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                conn.execute("PRAGMA schema_version").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} is not an openable SQLite database ({exc}). "
+                "Restore it from a backup or point BLUETEAM_MEM_DB elsewhere; this "
+                "check does not modify the file."
+            ) from exc
+
+    def _create_database(self, path: pathlib.Path) -> None:
+        """Create the database with mode 0600, so there is no permissive window.
+
+        Built beside the target and linked into place, so the configured path only
+        ever appears fully initialised at 0600. Creating it in place would expose a
+        0-byte file to a second process starting at the same moment, which is exactly
+        the state this check refuses.
+        """
+        import secrets
+        staging = pathlib.Path(f"{path}.init-{os.getpid()}-{secrets.token_hex(4)}")
+        try:
+            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.close(fd)
+            conn = sqlite3.connect(str(staging))
+            try:
+                # An assignment, not a read: page 1 is written here, so the file is a
+                # real database before it gets its final name.
+                conn.execute("PRAGMA user_version = 0")
+                conn.commit()
+            finally:
+                conn.close()
+            try:
+                os.link(staging, path)
+            except FileExistsError:
+                # Another process created it first; validate what it produced.
+                self._check_existing_database(path)
+                return
+        except OSError as exc:
+            raise ConfigurationError(
+                f"Cannot create BLUETEAM_MEM_DB {path} ({exc.strerror})."
+            ) from exc
+        except sqlite3.Error as exc:
+            raise ConfigurationError(
+                f"BLUETEAM_MEM_DB {path} could not be initialised ({exc})."
+            ) from exc
+        finally:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+        logger.info("Created memory store database %s (mode 0600)", path)
 
 
 @dataclass
@@ -1631,6 +1843,10 @@ def init_config() -> Config:
     global config
     config = Config.from_env()
     config.validate()
+    # Value validation cannot see the filesystem. A wrong path, an unsafe mode or a
+    # foreign owner fails here, at boot, instead of surfacing later as a per-call
+    # "unavailable: ..." status that reads like a memory bug.
+    config.memory.filesystem_check()
     config.emit_warnings()
     logger.info(
         "Configuration validated - Manager=%s, Indexer=%s, %d threat-intel providers.",

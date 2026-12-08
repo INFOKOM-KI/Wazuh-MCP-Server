@@ -540,15 +540,26 @@ def test_memory_declaration_is_not_operator_verified(tmp_path):
     assert "analyst_declared" in payload["definitions"]
 
 
-def test_recorded_by_is_caller_supplied_not_authenticated():
-    """Evidence pin: recorded_by is a free string defaulting to the trusted value;
-    no server-side identity binds it."""
+def test_recorded_by_is_inert_and_authority_is_derived():
+    """This used to pin the opposite: ``recorded_by`` defaulted to the trusted value and
+    nothing on the server bound it, so any caller could claim analyst authority. The
+    field is now accepted for compatibility, defaults to empty, and no path passes it to
+    the store - authorship comes from the authenticated caller.
+    """
+    import inspect
+
+    from mcp_server.core import memory_store
     from mcp_server.tools.investigation_history import MarkInvestigatedInput
+
     field = MarkInvestigatedInput.model_fields["recorded_by"]
-    assert field.default == "analyst"
+    assert field.default == "", "the field still implies a trust level"
     params = MarkInvestigatedInput(srcip="203.0.113.1", verdict="suspicious",
-                                   recorded_by="whoever")
-    assert params.recorded_by == "whoever"
+                                   recorded_by="analyst")
+    assert params.recorded_by == "analyst", "accepted for old clients"
+
+    source = inspect.getsource(memory_store.record_decision)
+    assert "actor: str" in source and "recorded_by" not in source.split('"""')[2], (
+        "the store must take a derived actor, never the request field")
 
 
 def test_aggregate_output_carries_no_raw_record_values(tmp_path):

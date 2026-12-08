@@ -22,8 +22,9 @@ from datetime import datetime, timezone
 from typing import Optional, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mcp.server.fastmcp import Context
-from mcp_server import (mcp, CROWDSEC_API_KEY_ENV, OTX_API_KEY_ENV,
+from mcp_server import (mcp, CHARACTER_LIMIT, CROWDSEC_API_KEY_ENV, OTX_API_KEY_ENV,
                         THREATFOX_API_KEY_ENV, VIRUSTOTAL_API_KEY)
+from mcp_server.core import memory_engine
 from mcp_server.core.external_egress import egress_enabled
 from mcp_server.core.http_client import (_api_call, _classify_api_error,
                                          normalize_public_ip)
@@ -119,6 +120,10 @@ class ThreatIntelAggregateInput(BaseModel):
         description="IOC to analyze: IP address, domain, or file hash (MD5/SHA1/SHA256).",
     )
     response_format: Literal["markdown", "json"] = Field(default="markdown")
+    refresh: bool = Field(
+        default=False,
+        description="Ignore a stored result for this indicator and query the providers "
+                    "again. Only meaningful when result memory is enabled.")
 
     @field_validator("indicator")
     @classmethod
@@ -521,12 +526,37 @@ def _malicious_mark(is_malicious: bool | None) -> str:
     return "✅" if is_malicious else "❌"
 
 
+def _publish_memory_outcome(output: TIQueryOutput, body: str, published) -> None:
+    """Declare this result cacheable only when it is complete and fits the ceiling.
+
+    Complete means every provider that was actually queried answered. A provider that
+    was never sent - no API key, unsupported indicator type, refused locally before
+    transport - belongs to the deployment, not to this call, so its absence does not
+    block capture; the body already states it. Anything else (a failed provider, no
+    answered provider at all, an over-ceiling body) is published as ``partial``, which
+    the engine refuses to store.
+
+    Evidence is empty on purpose: the payload is the report this tool assembled, not a
+    document that can be cited back to a source.
+    """
+    complete = (output.providers_failed == 0 and output.providers_ok >= 1
+                and len(body) <= CHARACTER_LIMIT)
+    memory_engine.set_outcome(memory_engine.ToolOutcome(
+        completeness="complete" if complete else "partial",
+        cacheable=complete,
+        payload=published,
+        evidence_locators=[],
+        records_total=output.providers_total,
+        records_returned=output.providers_ok))
+
+
 # MCP Tool
 @mcp.tool(
     name="blueteam_threat_intel_aggregate",
     annotations={"readOnlyHint": True, "destructiveHint": False,
                  "idempotentHint": True, "openWorldHint": True},
 )
+@memory_engine.memoized(tool_name="blueteam_threat_intel_aggregate")
 async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
                                            ctx: Context | None = None) -> str:
     """Aggregate threat intelligence from all available providers for one IOC.
@@ -589,6 +619,19 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
     count attempted upstream providers. A provider that is not configured, does not
     support the indicator type, is refused locally before transport, or fails its
     input validation is excluded from the ratio and stays in ``errors[]``.
+
+    **Result memory (opt-in).** With ``BLUETEAM_MEMO_ENABLED=true`` a complete result is
+    captured under the caller's own security partition for ``BLUETEAM_MEMO_TTL_SECONDS``
+    (300 s by default), and a repeat call with the same indicator and response format is
+    served from that snapshot. The replay is the same body prefixed by a ``_replay``
+    block carrying ``captured_at`` and ``age_seconds``. Provider freshness fields inside
+    the body - ``retrieved_at``, ``cache_age_seconds``, ``cache_ttl_seconds`` - describe
+    the state at **capture** time, not the provider's current state; read ``_replay`` for
+    the snapshot's age. ``refresh=true`` skips the lookup and queries the providers
+    again. A result is captured only when every queried provider answered and the body
+    fits the response ceiling, so a partial answer is never stored as a successful one.
+    A replay sends nothing, so no provider request, quota, or consent gate runs for it;
+    access to the snapshot stays bound to the caller's partition.
     """
     _audit_log("blueteam_threat_intel_aggregate", {"indicator": params.indicator})
     ind_type = _classify_indicator(params.indicator)
@@ -621,7 +664,9 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
     output = _aggregate(results)
 
     if params.response_format == "json":
-        return _truncate_if_needed(json.dumps(output.model_dump(), indent=2, default=str))
+        body = json.dumps(output.model_dump(), indent=2, default=str)
+        _publish_memory_outcome(output, body, json.loads(body))
+        return _truncate_if_needed(body)
 
     # Markdown
     lines = [f"# Threat Intel Aggregate: `{params.indicator}`", "",
@@ -728,4 +773,6 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
         for p in pulses[:5]:
             lines.append(f"- **{p.get('name','?')}**: {p.get('author','?')}")
 
-    return _truncate_if_needed("\n".join(lines))
+    body = "\n".join(lines)
+    _publish_memory_outcome(output, body, body)
+    return _truncate_if_needed(body)

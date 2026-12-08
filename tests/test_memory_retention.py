@@ -57,7 +57,7 @@ def _subject_units(subject: str) -> list[dict]:
 
 
 def _a_reason(subject: str, notes: str, verdict: str = "suspicious") -> dict:
-    memory_store.record_decision(srcip=subject.split(":", 1)[1], verdict=verdict, notes=notes)
+    memory_store.record_decision(srcip=subject.split(":", 1)[1], verdict=verdict, notes=notes, actor="analyst")
     return next(unit for unit in _subject_units(subject)
                 if unit["kind"] == "reason" and unit["text"] == notes.strip())
 
@@ -104,7 +104,7 @@ def test_ttl_zero_keeps_everything():
 
 
 def test_analyst_decision_survives_any_age():
-    memory_store.record_decision(srcip="203.0.113.164", verdict="true_positive", notes="confirmed")
+    memory_store.record_decision(srcip="203.0.113.164", verdict="true_positive", notes="confirmed", actor="analyst")
     decision = next(unit for unit in _subject_units("srcip:203.0.113.164")
                     if unit["kind"] == "decision")
     _backdate(decision["unit_id"], 400)
@@ -125,8 +125,8 @@ def test_invalidated_row_is_never_pruned_or_resurrected():
 
 def test_at_most_five_protected_rows_per_subject():
     for verdict in memory_store.VERDICTS:
-        memory_store.record_decision(srcip="203.0.113.166", verdict=verdict, notes=f"note for {verdict}")
-    memory_store.record_decision(srcip="203.0.113.166", verdict="clean", notes="note for clean")
+        memory_store.record_decision(srcip="203.0.113.166", verdict=verdict, notes=f"note for {verdict}", actor="analyst")
+    memory_store.record_decision(srcip="203.0.113.166", verdict="clean", notes="note for clean", actor="analyst")
     protected = [unit for unit in _subject_units("srcip:203.0.113.166")
                  if memory_store._is_protected(unit)]
     assert len(protected) == len(memory_store.VERDICTS)
@@ -155,12 +155,12 @@ def test_eviction_order_is_total():
 
 def test_prune_makes_room_at_capacity():
     config.memory.max_units_per_subject = 2
-    memory_store.record_decision(srcip="203.0.113.168", verdict="true_positive", notes="confirmed")
+    memory_store.record_decision(srcip="203.0.113.168", verdict="true_positive", notes="confirmed", actor="analyst")
     stale = _a_reason("srcip:203.0.113.168", "confirmed", verdict="true_positive")
     _backdate(stale["unit_id"], 400)
     assert len(_subject_units("srcip:203.0.113.168")) == 2
     memory_store.record_decision(srcip="203.0.113.168", verdict="true_positive",
-                                 notes="new evidence")
+                                 notes="new evidence", actor="analyst")
     units = _subject_units("srcip:203.0.113.168")
     assert len(units) == 2
     assert stale["unit_id"] not in [unit["unit_id"] for unit in units]
@@ -170,8 +170,8 @@ def test_prune_makes_room_at_capacity():
 
 def test_fresh_rows_at_capacity_are_still_refused():
     config.memory.max_units_per_subject = 2
-    memory_store.record_decision(srcip="203.0.113.169", verdict="true_positive", notes="one")
-    refused = memory_store.record_decision(srcip="203.0.113.169", verdict="suspicious", notes="two")
+    memory_store.record_decision(srcip="203.0.113.169", verdict="true_positive", notes="one", actor="analyst")
+    refused = memory_store.record_decision(srcip="203.0.113.169", verdict="suspicious", notes="two", actor="analyst")
     assert refused["decision"] == "capacity"
     assert refused["reason"] == "capacity"
     assert len(_subject_units("srcip:203.0.113.169")) == 2
@@ -239,7 +239,7 @@ def test_different_trust_classes_never_merge():
 def test_analyst_decision_and_identical_text_never_merge():
     subject = "srcip:203.0.113.176"
     memory_store.record_decision(srcip="203.0.113.176", verdict="true_positive",
-                                 notes="verified by the analyst")
+                                 notes="verified by the analyst", actor="analyst")
     _a_reason(subject, "verified by the analyst", verdict="true_positive")
     assert memory_store.prune_memory()["merged"] == 0
     kinds = [unit["kind"] for unit in _subject_units(subject)]
@@ -278,7 +278,7 @@ def test_merge_preserves_recall_evidence_and_rank():
 
 def test_failed_prune_rolls_back_without_losing_the_store(monkeypatch):
     config.memory.max_units_per_subject = 3
-    memory_store.record_decision(srcip="203.0.113.179", verdict="true_positive", notes="confirmed")
+    memory_store.record_decision(srcip="203.0.113.179", verdict="true_positive", notes="confirmed", actor="analyst")
     _a_reason("srcip:203.0.113.179", "evidence", verdict="true_positive")
     before = len(_subject_units("srcip:203.0.113.179"))
 
@@ -286,7 +286,7 @@ def test_failed_prune_rolls_back_without_losing_the_store(monkeypatch):
         raise sqlite3.OperationalError("disk went away")
 
     monkeypatch.setattr(memory_store, "_prune_subject", exploding)
-    result = memory_store.record_decision(srcip="203.0.113.179", verdict="suspicious", notes="new")
+    result = memory_store.record_decision(srcip="203.0.113.179", verdict="suspicious", notes="new", actor="analyst")
     assert result["status"].startswith("unavailable"), result
     assert len(_subject_units("srcip:203.0.113.179")) == before
 
@@ -315,7 +315,7 @@ def test_concurrent_writes_at_capacity_never_exceed_it():
         barrier.wait()
         try:
             results.append(memory_store.record_decision(
-                srcip="203.0.113.180", verdict="suspicious", notes=f"fresh {index}"))
+                srcip="203.0.113.180", verdict="suspicious", notes=f"fresh {index}", actor="analyst"))
         except Exception as e:
             results.append({"status": f"raised: {e}"})
 

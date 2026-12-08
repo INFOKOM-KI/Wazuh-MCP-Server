@@ -851,6 +851,36 @@ config_template() {
 # export BLUETEAM_MEM_MAX_UNITS_PER_SUBJECT="50"            # write-time cap, no eviction
 # export BLUETEAM_MEM_TTL="7776000"                        # 90 days from the last confirmation; 0 = never expire
 
+# Result memory (opt-in, separate switch): cached tool results plus the analyses built
+# from them. Both switches share BLUETEAM_MEM_DB. Turning this on does not by itself
+# populate anything: a tool must declare its result cacheable, and read tools answer
+# "disabled" or "empty" until one does.
+# export BLUETEAM_MEMO_ENABLED="true"
+# export BLUETEAM_DATA_NAMESPACE="wazuh-prod"              # REQUIRED with memo: names the cluster whose data answers the query, no hostname fallback
+# export BLUETEAM_TENANT_ID="default"                      # partition dimension
+# export BLUETEAM_MEMO_TTL_SECONDS="300"                   # snapshot retention; 0 is rejected at startup, the rows would be born expired
+# export BLUETEAM_ANALYSIS_TTL_SECONDS="7776000"           # stored analyses, 90 days; 0 writes an analysis already expired
+# export BLUETEAM_MEMO_MAX_ROWS="2000"                     # per-partition admission limit: refuses new captures, never evicts
+# export BLUETEAM_PAYLOAD_MAX_BYTES="131072"               # per stored payload, 1 KiB..1 MiB
+# export BLUETEAM_MEMO_DB_BUSY_MS="250"                    # result-path SQLite lock wait; the units path uses a fixed 5 s
+# export BLUETEAM_MEMO_INGEST_LAG_SECONDS="900"            # freshness assumption, not a measured watermark
+# stdio carries no request to authenticate, so memory stays off there unless this
+# process-level label is set. It is a label, not a credential: every client sharing this
+# process shares it, and stdio gets read scope only.
+# export BLUETEAM_STDIO_PRINCIPAL="analyst-workstation"
+# Filesystem contract: BLUETEAM_MEM_DB must be absolute. The server creates a missing
+# directory 0700 and a new database 0600, and never chmods, chowns, replaces or repairs
+# an existing one - it refuses to start instead when that file is group/world
+# accessible, owned by another user, 0 bytes, or not a SQLite database.
+
+# Optional L3 semantic retrieval over stored analyses. Necessary but not sufficient:
+# it also needs fastembed installed and the embedding model already on disk (the RAG
+# bootstrap above downloads it). Nothing here is enabled by the installer.
+# export BLUETEAM_RAG_ENABLED="true"                       # off by default; without it, analysis search and digest answer "disabled"
+# export BLUETEAM_RAG_DB="/opt/blue-team-mcp/rag.db"       # separate SQLite file from BLUETEAM_MEM_DB
+# export BLUETEAM_RAG_MODEL="BAAI/bge-small-en-v1.5"       # must be present in fastembed's TextEmbedding registry
+# export BLUETEAM_RAG_CACHE_PATH="/opt/blue-team-mcp/rag-cache"  # model files live here; local_files_only unless a download is explicitly allowed
+
 # Beacon detection exclusions (comma-separated IPs; known health-check/monitoring infra)
 # export BLUETEAM_BEACON_EXCLUDE_IPS="10.0.0.1,10.0.0.2"
 

@@ -33,7 +33,7 @@ from functools import lru_cache
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from mcp_server.core import memory_store
-from mcp_server.core.audit import SECRET_PARAM_KEYS, _audit_log
+from mcp_server.core.audit import SECRET_PARAM_KEYS, _audit_log, _truncate_if_needed
 from mcp_server.core.config import config
 from mcp_server.core.server_auth import memory_identity
 
@@ -379,12 +379,17 @@ class MemoPolicy:
     """Per-tool memoization declaration, built by the adapter on every call.
 
     ``precheck`` is optional and runs before execution: it decides eligibility and
-    supplies the environment dimensions and the absolute window that enter the key.
+    supplies the environment dimensions and the absolute window. Whether that window
+    also keys the request is ``window_in_key``: a tool whose caller passes a *relative*
+    window (``since="24h"``) records the resolved bounds on the capture but must not
+    key on them, or every call would resolve to a slightly different window and no
+    replay would ever happen. Defaults to True, so nothing changes unless a tool asks.
     """
     tool_name: str
     required_permission: str = "read"
     render_class: str = "structured"
     precheck: Optional[Any] = field(default=None, compare=False, repr=False)
+    window_in_key: bool = True
 
 
 @dataclass
@@ -562,11 +567,18 @@ def freshness_state(window_end: str) -> str:
 
 
 def replay_meta(snapshot: Mapping) -> dict:
+    """Replay provenance. ``captured_at`` is when the snapshot was stored, and it is
+    the only field a reader should use to judge how old the body is.
+
+    ``stored_at`` is kept because it is part of the published replay contract; the two
+    always carry the same value.
+    """
     return {
         "hit": True,
         "replay": True,
         "memref": snapshot["memref"],
         "fingerprint": str(snapshot["snapshot_id"])[:12],
+        "captured_at": snapshot["created_at"],
         "stored_at": snapshot["created_at"],
         "age_seconds": _age_seconds(snapshot["created_at"]),
         "window": {"from": snapshot["window_start"], "to": snapshot["window_end"]},
@@ -582,8 +594,12 @@ def render_replay(render_class: str, payload_text: str, meta: Mapping,
     """Render a stored payload for a replay.
 
     Structured payloads keep their field names; ``_replay`` is the only key added.
-    Markdown bodies are returned verbatim after a metadata block and a separator, so
-    the body itself stays byte-identical to the fresh response.
+    A body that is not an object (a list or a scalar) is wrapped as
+    ``{"_replay": ..., "payload": <body>}`` instead of being returned verbatim: a
+    replay that is byte-identical to a fresh answer hides its own age, and age is the
+    one thing a replay must never conceal. Markdown bodies are returned verbatim after
+    a metadata block and a separator, so the body itself stays byte-identical to the
+    fresh response.
     """
     if render_class == "markdown":
         block = json.dumps(dict(meta), indent=2, ensure_ascii=False)
@@ -592,9 +608,10 @@ def render_replay(render_class: str, payload_text: str, meta: Mapping,
         body = json.loads(payload_text)
     except (TypeError, ValueError):
         return payload_text
-    if not isinstance(body, dict):
-        return payload_text
-    merged = {"_replay": dict(meta), **body}
+    if isinstance(body, dict):
+        merged = {"_replay": dict(meta), **body}
+    else:
+        merged = {"_replay": dict(meta), "payload": body}
     if response_format == "toon":
         from mcp_server.core.toon import encode_toon
         return encode_toon(merged)
@@ -685,7 +702,8 @@ async def begin(policy: MemoPolicy, params: Any) -> BeginResult:
                           tool_name=policy.tool_name,
                           required_permission=policy.required_permission,
                           render_class=policy.render_class, params=raw,
-                          window=pre.window, env_dims=pre.env_dims)
+                          window=pre.window if policy.window_in_key else None,
+                          env_dims=pre.env_dims)
 
         if not getattr(params, "refresh", False):
             replay, meta = await asyncio.to_thread(_lookup_sync, key, partition,
@@ -793,7 +811,18 @@ async def commit(capture: CaptureContext, result: Any) -> dict:
             records_returned=outcome.records_returned)
         result = {"status": stored.get("status", "ok"), "memref": stored.get("memref"),
                   "capture_gen": capture.capture_gen}
-        if outcome.analysis is not None:
+        if result["status"] == "capacity":
+            # Admission control, not a storage failure: the tool's own result is
+            # returned unchanged. Counts and the generation only - a partition id has
+            # no business in an audit line, and neither does a payload.
+            _audit_log(capture.policy.tool_name, {},
+                       detail={"memory": {"result": "capacity",
+                                          "cap": stored.get("cap"),
+                                          "live": stored.get("live"),
+                                          "capture_gen": capture.capture_gen}},
+                       phase="memory", record_metric=False)
+            return result
+        if result["status"] == "ok" and outcome.analysis is not None:
             result["analysis"] = await _record_analysis(
                 capture, outcome, payload_id=stored.get("payload_id", ""),
                 stored_text=stored_text, manifest_hash=manifest_hash,
@@ -833,8 +862,26 @@ async def fetch(memref: str) -> dict:
         return {"status": "error", "error": type(exc).__name__}
 
 
+def _capped(result: Any, params: Any) -> Any:
+    """Apply the transport ceiling to a memoized response.
+
+    The same rule ``@blueteam_tool`` already applies, so the two registration paths
+    cannot hand a caller different output sizes for the same body: the caller sees at
+    most ``CHARACTER_LIMIT``, the store keeps the full result, and an over-cap JSON
+    document becomes a valid JSON size notice rather than a sliced one. Skipped for
+    TOON (slicing corrupts the format) and for non-strings that FastMCP serializes
+    itself.
+    """
+    if not isinstance(result, str):
+        return result
+    if str(getattr(params, "response_format", "") or "").lower() == "toon":
+        return result
+    return _truncate_if_needed(
+        result, bypass=bool(getattr(params, "bypass_character_limit", False)))
+
+
 def memoized(*, tool_name: str, required_permission: str = "read",
-             precheck: Optional[Any] = None):
+             precheck: Optional[Any] = None, window_in_key: bool = True):
     """Adapter for a function registered through ``@mcp.tool(...)``.
 
     Apply it *under* the registration decorator::
@@ -866,12 +913,13 @@ def memoized(*, tool_name: str, required_permission: str = "read",
         async def wrapper(*args, **kwargs):
             params = args[0] if args else next(iter(kwargs.values()), None)
             policy = MemoPolicy(tool_name, required_permission,
-                                render_class_for(params), precheck)
+                                render_class_for(params), precheck,
+                                window_in_key=window_in_key)
             started = await begin(policy, params)
             if started.replay is not None:
                 # begin() already wrote the replay audit entry; logging here as well
                 # would give one invocation two records.
-                return started.replay
+                return _capped(started.replay, params)
             # A miss has no entry yet, and this adapter has no decorator audit of its
             # own, so the call would otherwise be invisible in the trail.
             _audit_log(tool_name, {key: str(value)[:100]
@@ -880,18 +928,29 @@ def memoized(*, tool_name: str, required_permission: str = "read",
                 result = await func(*args, **kwargs)
                 if started.capture is not None:
                     await commit(started.capture, result)
-                return result
+                return _capped(result, params)
             finally:
                 if started.capture is not None:
                     reset_outcome(started.capture.outcome_token)
 
-        if sig is not None:
-            wrapper.__signature__ = sig
-        wrapper.__annotations__ = {
+        resolved = {
             key: (eval(value, func.__globals__)  # noqa: S307 - same file's globals
                   if isinstance(value, str) else value)
             for key, value in getattr(func, "__annotations__", {}).items()
         }
+        if sig is not None:
+            # Resolve the signature's annotations too, not only __annotations__. Under
+            # PEP 563 both carry strings, and a consumer that reads __signature__ then
+            # hands pydantic an unresolvable forward reference for the params model.
+            try:
+                sig = sig.replace(
+                    parameters=[p.replace(annotation=resolved.get(p.name, p.annotation))
+                                for p in sig.parameters.values()],
+                    return_annotation=resolved.get("return", sig.return_annotation))
+            except (TypeError, ValueError):
+                pass
+            wrapper.__signature__ = sig
+        wrapper.__annotations__ = resolved
         wrapper.__module__ = func.__module__
         return wrapper
 
@@ -1021,13 +1080,29 @@ DIGEST_CLAIM_TITLES = {
 }
 
 
+DIGEST_SUMMARY_CHARS = 200
+"""Per-entry ceiling for the stored summary.
+
+The digest exists to replace N full records with one bounded view, so an entry carries
+the conclusion plus enough context to judge it, never the body behind it. The whole
+entry is one string: ``_digest_fit`` can therefore only drop an analysis, never cut one
+between its metadata and its summary.
+"""
+
+
 def _digest_line(hit: Mapping) -> str:
     confidence = ("n/a" if hit.get("confidence") is None
                   else f"{hit['confidence']:.2f}")
-    return (f"- `{hit['subject']}` · {hit['analysis_type']} · "
+    head = (f"- `{hit['subject']}` · {hit['analysis_type']} · "
             f"verdict {hit['verdict'] or 'none'} · conf {confidence} · "
             f"{hit['freshness_state']} · {hit['created_at']} · "
             f"{hit['evidence_count']} ref(s) · id {hit['analysis_id'][:10]}")
+    summary = " ".join(str(hit.get("summary") or "").split())
+    if not summary:
+        return head
+    if len(summary) > DIGEST_SUMMARY_CHARS:
+        summary = summary[:DIGEST_SUMMARY_CHARS - 1] + "\u2026"
+    return f"{head}\n  {summary}"
 
 
 def _digest_header(result: Mapping) -> str:
@@ -1174,12 +1249,113 @@ def authorized_permissions(identity) -> list[str]:
     return sorted(held | {"read"})
 
 
+def _hit_from_row(row: Mapping, permission: str, evidence: Sequence[Mapping],
+                  score: float = 0.0) -> dict:
+    """One analysis row in the shape every retrieval backend returns.
+
+    Both backends emit exactly these keys, so the digest renders the same fields
+    whichever one answered and a caller never has to know which ran.
+    """
+    return {
+        "analysis_id": row["analysis_id"],
+        "analysis_type": row["analysis_type"],
+        "claim_class": row["claim_class"],
+        "subject": row["subject"],
+        "verdict": row["verdict"],
+        "summary": row.get("summary") or "",
+        "confidence": row["confidence"],
+        "freshness_state": row["freshness_state"],
+        "assessment_status": row["assessment_status"],
+        "created_at": row["created_at"],
+        "revision_of": row["revision_of"],
+        "security_partition": row["security_partition"],
+        "permission": permission,
+        "score": score,
+        "evidence_count": len(evidence),
+        "evidence": [
+            {"source": e["source"], "data_namespace": e["data_namespace"],
+             "index_name": e["index_name"], "doc_id": e["doc_id"],
+             "doc_timestamp": e["doc_timestamp"], "doc_sha256": e["doc_sha256"],
+             "retrieval_state": e["retrieval_state"]} for e in evidence],
+    }
+
+
+def _recent_hits(rows: Sequence[Mapping], permission: str, filters: Mapping):
+    """Validated hits for rows already scoped by subject and partition."""
+    kept, reasons = [], {"missing": 0, "superseded": 0, "filtered": 0}
+    for row in rows:
+        if not row.get("analysis_id"):
+            reasons["missing"] += 1
+            continue
+        if row.get("superseded_by"):
+            # A superseded revision is history, not the current conclusion; the digest
+            # must not render it as a second, competing answer for the same subject.
+            reasons["superseded"] += 1
+            continue
+        if not _matches_filters(row, filters):
+            reasons["filtered"] += 1
+            continue
+        try:
+            evidence = memory_store.evidence_for_analysis(row["analysis_id"])
+        except memory_store.MemoryStoreError:
+            continue
+        kept.append(_hit_from_row(row, permission, evidence))
+    return kept, reasons
+
+
+def _subject_rows_sync(subject: str, partition: str, limit: int, permission: str,
+                       filters: Mapping):
+    rows = memory_store.analyses_for_subject(subject, partition, limit)
+    hits, _reasons = _recent_hits(rows, permission, filters)
+    return rows, hits
+
+
+async def _recent_by_subject(identity, permissions: Sequence[str], subject: str,
+                             filters: Mapping, bound: int) -> dict:
+    """Subject-recency retrieval that needs no index.
+
+    ``analyses_for_subject`` is already scoped to one subject and one partition, so
+    nothing here can cross a principal, tenant or namespace boundary. One spare row is
+    requested so "there is more history" is observable instead of implied: a scope that
+    returns the full window is reported as capped, and the digest says so.
+    """
+    want = min(bound + 1, 100)
+    merged: dict[str, dict] = {}
+    scopes: list[dict] = []
+    capped: list[dict] = []
+    for permission in permissions:
+        partition = caller_partition(identity, permission)
+        rows, kept = await asyncio.to_thread(
+            _subject_rows_sync, subject, partition, want, permission, filters)
+        scopes.append({"permission": permission, "status": "ok",
+                       "candidates": len(rows), "kept": len(kept)})
+        # `want` is already clamped to the store's 100-row ceiling; the second test
+        # states that invariant so a future raise of the bound cannot silently turn a
+        # truncated history into an apparently complete one.
+        if len(rows) >= want or len(rows) >= 100:
+            capped.append({"permission": permission})
+        for hit in kept:
+            merged.setdefault(hit["analysis_id"], hit)
+
+    ranked = sorted(merged.values(), key=lambda hit: hit["created_at"],
+                    reverse=True)[:bound]
+    detail = {"searched_scopes": [scope["permission"] for scope in scopes],
+              "failed_scopes": [],
+              "capped_scopes": [scope["permission"] for scope in capped][:5],
+              "candidate_window": max((scope["candidates"] for scope in scopes),
+                                      default=0),
+              "cap_reached": bool(capped)}
+    status = "partial" if capped else ("ok" if ranked else "empty")
+    return {"status": status, "hits": ranked, "scopes": scopes,
+            "backend": "subject_recency", **detail}
+
+
 def _current_hits(hits: list, partition: str, policy: str, permission: str,
                   filters: Optional[Mapping] = None) -> tuple[list, dict, str]:
     """Keep only hits whose analysis row is current, in scope, and matching filters.
 
     Returns ``(kept, reasons, read_error)``. A storage failure while reading the row
-    or its evidence fails the whole scope; a row that simply is not there is counted
+    or its evidence fails the whole scope; a row that is not there is counted
     as ``missing``. Those are different outcomes and must not be merged.
     """
     stamp = memory_store.now_iso()
@@ -1215,27 +1391,7 @@ def _current_hits(hits: list, partition: str, policy: str, permission: str,
             evidence = memory_store.evidence_for_analysis(analysis_id)
         except memory_store.MemoryStoreError:
             return [], reasons, "evidence_read_failed"
-        kept.append({
-            "analysis_id": row["analysis_id"],
-            "analysis_type": row["analysis_type"],
-            "claim_class": row["claim_class"],
-            "subject": row["subject"],
-            "verdict": row["verdict"],
-            "confidence": row["confidence"],
-            "freshness_state": row["freshness_state"],
-            "assessment_status": row["assessment_status"],
-            "created_at": row["created_at"],
-            "revision_of": row["revision_of"],
-            "security_partition": row["security_partition"],
-            "permission": permission,
-            "score": hit.get("vector_score", 0.0),
-            "evidence_count": len(evidence),
-            "evidence": [
-                {"source": e["source"], "data_namespace": e["data_namespace"],
-                 "index_name": e["index_name"], "doc_id": e["doc_id"],
-                 "doc_timestamp": e["doc_timestamp"], "doc_sha256": e["doc_sha256"],
-                 "retrieval_state": e["retrieval_state"]} for e in evidence],
-        })
+        kept.append(_hit_from_row(row, permission, evidence, hit.get("vector_score", 0.0)))
     return kept, reasons, ""
 
 
@@ -1345,6 +1501,11 @@ async def search_analysis(text: str, *, top_k: int = 10,
         filters = {"analysis_type": analysis_type, "claim_class": claim_class,
                    "subject": subject, "since": since}
         bound = max(1, min(int(top_k or 10), 50))
+        if not config.rag.enabled and subject:
+            # No index, exact subject: the store already answers this, and answering
+            # "disabled" would hide history sitting in the same database.
+            return await _recent_by_subject(identity, permissions, subject, filters,
+                                            bound)
 
         merged, scopes = {}, []
         for permission in permissions:

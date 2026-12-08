@@ -217,8 +217,14 @@ def test_pruning_reclaims_after_the_analysis_ttl(memo_db):
 def test_a_zero_ttl_means_written_already_expired(memo_db):
     config.memory.analysis_ttl_seconds = 0
     _capture()
-    row = memory_store.analyses_for_subject(SUBJECT, _partition())[0]
-
+    # Read it by id: analyses_for_subject filters expired rows by contract, so it
+    # could not observe the state this test is about.
+    with sqlite3.connect(config.memory.db_path) as conn:
+        analysis_id = conn.execute(
+            "SELECT analysis_id FROM analysis ORDER BY created_gen DESC LIMIT 1"
+        ).fetchone()[0]
+    row = memory_store.get_analysis(analysis_id)
+    assert row is not None, "fixture: nothing was written"
     assert row["expires_at"] == row["created_at"], "stored, then immediately stale"
     assert memory_engine.analysis_is_current(
         row, _partition(), memory_engine.live_policy_fingerprint()) is False

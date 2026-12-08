@@ -31,7 +31,6 @@ _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 _DOMAIN_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$")
 _HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
 
-# Valid OTX indicator types
 _VALID_TYPES = ("IPv4", "IPv6", "domain", "hostname", "url", "file")
 
 

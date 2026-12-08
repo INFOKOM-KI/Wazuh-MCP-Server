@@ -799,7 +799,107 @@ export BLUETEAM_MEM_MAX_UNITS_PER_SUBJECT="50"
 export BLUETEAM_MEM_TTL="7776000"
 ```
 
-Create the database with a parent directory that is writable by the service. `BLUETEAM_MEM_DB` must be an absolute path; validation rejects `BLUETEAM_MEM_ENABLED=true` if the DB path is incorrect. Memory may contain decisions and analyst reasoning, so restrict access, retention, and deletion procedures. In the relevant implementation, `BLUETEAM_MEM_TTL=0` means entries do not expire; do not choose that value without explicit consideration.
+Memory is two mechanisms with separate switches that share one file. Enabling one does
+not enable the other.
+
+| | Investigation memory | Result memory and stored analyses |
+|---|---|---|
+| Switch | `BLUETEAM_MEM_ENABLED` | `BLUETEAM_MEMO_ENABLED` |
+| File | `BLUETEAM_MEM_DB` | `BLUETEAM_MEM_DB` (same file) |
+| Also required | nothing further | `BLUETEAM_DATA_NAMESPACE` |
+| What it holds | prior analyst decisions and their reasons, per subject IP | tool results captured for reuse, and the analyses built from them |
+| Read tools | `blueteam_memory_recall` | `blueteam_memory_fetch`, `_search`, `_digest` |
+
+```bash
+# Result memory (opt-in, separate switch from investigation memory)
+export BLUETEAM_MEMO_ENABLED="true"
+export BLUETEAM_DATA_NAMESPACE="wazuh-prod"   # required with memo; no hostname fallback
+export BLUETEAM_TENANT_ID="default"
+export BLUETEAM_MEMO_TTL_SECONDS="300"
+export BLUETEAM_ANALYSIS_TTL_SECONDS="7776000"
+export BLUETEAM_MEMO_MAX_ROWS="2000"
+export BLUETEAM_PAYLOAD_MAX_BYTES="131072"
+export BLUETEAM_MEMO_DB_BUSY_MS="250"
+export BLUETEAM_MEMO_INGEST_LAG_SECONDS="900"
+# stdio only: a process-level label, not a credential (see below)
+export BLUETEAM_STDIO_PRINCIPAL="analyst-workstation"
+```
+
+**Turning the switch on does not create data.** A tool must declare its result cacheable
+for anything to be stored. Until a tool does, the read tools answer `disabled` or `empty`
+and the file only holds a schema. Result caching, analysis storage and semantic retrieval
+are separate capabilities; do not treat an enabled flag as proof that any of them is
+working.
+
+**Filesystem contract.** `BLUETEAM_MEM_DB` must be an absolute path. At startup the
+server:
+
+- creates a missing directory `0700` and a new database file `0600`, and
+- refuses to start, with the remedy in the message, if an existing file is group/world
+  accessible, owned by another user, 0 bytes, not a SQLite database, a symlink, or a
+  directory; or if the parent directory is not writable by the service user.
+
+The server never chmods, chowns, replaces, initialises or repairs an existing database.
+Memory holds investigation history, so set `chmod 600` and the right owner yourself
+rather than relying on the defaults. A `-wal`/`-shm` pair beside the file is left exactly
+as found: the check reads the header and opens the database immutably, so it takes no
+locks, writes no read marks and never checkpoints or creates a sidecar. The directory
+must still be writable for the service user, because SQLite needs to create its journal
+there once the server starts writing.
+
+**Capacity is not storage size.** `BLUETEAM_MEMO_MAX_ROWS` is a per-partition admission
+limit on reader-visible snapshots. At the limit a new capture is refused with
+`status="capacity"` in the audit log and nothing is evicted or deleted; the original tool
+call still returns its real result. Expired rows do not count against the limit, because
+readers cannot see them already. They are removed from disk only by an explicit
+maintenance run, so the file can grow past the limit until that happens. Do not read the
+knob as a disk quota.
+
+**Two zero-TTL conventions, deliberately opposite.** `BLUETEAM_MEM_TTL=0` keeps
+investigation units forever. `BLUETEAM_MEMO_TTL_SECONDS=0` is rejected at startup: a
+snapshot row would be written already expired, so the cache could store and never serve.
+`BLUETEAM_ANALYSIS_TTL_SECONDS=0` writes an analysis that is immediately expired, which
+is only useful in tests.
+
+**Identity on each transport.** Over HTTP, an authenticated API key identifies the
+caller and its partition. Over stdio there is no request to authenticate, so memory stays
+off unless `BLUETEAM_STDIO_PRINCIPAL` names the process. That value is a label hashed into
+the partition, not a credential: every client sharing the process shares it, and stdio
+holds read scope only. Do not describe it as per-analyst isolation.
+
+**Investigation Memory is team memory in this deployment.** The first supported
+topology is one HTTP server process, one shared API key, one SOC team. Every unit is
+shared by everyone holding that credential, and a decision recorded through it is stored
+as advisory provenance (`mcp-principal`), never as a verified individual analyst: one key
+cannot tell two people apart. That advisory label is about **authorship, not about
+effects**: an authorized caller's verdict still writes the history entry, the investigation
+memory record, the attacker registry, the false-positive KB and the case verdict. Anyone
+holding the shared key with `wazuh:write` is trusted to invoke those operations in T2; the
+label only stops the result from being read as a verified individual analyst decision.
+Do not run two differently authenticated processes against one `BLUETEAM_MEM_DB`;
+per-analyst unit isolation does not exist yet. Investigation Memory
+writes are refused on stdio, with or without `BLUETEAM_STDIO_PRINCIPAL`, because stdio is
+read-only, and they require `wazuh:write` on HTTP: a read-only credential can investigate
+but cannot record a verdict. The workflow tools carry the same gate - `record_verdict=true`
+on `blueteam_investigation_workflow` or `blueteam_playbook_run` is refused for a read-only
+credential, while the workflow itself still runs with `record_verdict=false`. Result Memory
+keeps its per-principal partition, so rotating the API key starts a new Result Memory
+partition while the shared Investigation Memory units stay readable.
+
+**Semantic retrieval (L3) is a separate capability and is off by default.**
+`BLUETEAM_RAG_ENABLED=true` alone is not enough. It also needs `BLUETEAM_RAG_DB` (its own
+SQLite file, never the memory file), the embedding model already present on disk under
+`BLUETEAM_RAG_CACHE_PATH`, the model name in `BLUETEAM_RAG_MODEL` present in fastembed's
+embedding registry, and fastembed installed. Embeddings run in-process with
+`local_files_only=True`, so no query or document text leaves the host; only an explicit
+`BLUETEAM_RAG_ALLOW_DOWNLOAD=true` permits a download. Headroom in
+`BLUETEAM_RAG_MAX_CHUNKS` matters because a capped corpus rejects chunks. Separately, the
+reranker is enabled by default and refuses to boot without fastembed, so a host without
+it needs `BLUETEAM_RERANK_ENABLED=false`.
+
+**Timeouts differ between the two paths.** Investigation-memory writes use a fixed 5 s
+SQLite lock wait; the result path uses `BLUETEAM_MEMO_DB_BUSY_MS` (default 250 ms) so a
+locked cache fails fast rather than stalling a tool call.
 
 ### 13.7 Local case RAG and reranker
 

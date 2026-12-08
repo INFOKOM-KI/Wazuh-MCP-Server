@@ -93,11 +93,16 @@ def test_no_budget_satisfies_both_requirements_on_long_notes():
     assert reduction < 0.25, f"reduction at the preserving budget is {reduction:.3f}"
 
 
-def test_frozen_gate_fixture_result_stands_at_31_8_percent():
-    """The gate result that remains valid on short notes, with zero coverage loss."""
+def test_frozen_gate_fixture_result_stands_at_the_recorded_baseline():
+    """The gate result that remains valid on short notes, with zero coverage loss.
+
+    This number moved from 0.318 to 0.330 when advisory decisions started keeping their
+    reasoning: the fixture corpus gained the tainted reason units it used to drop, so the
+    digest has more to carry. Zero coverage loss is still required.
+    """
     subjects = _subjects(bench.FIXTURE, half="gate")
     assert _loss(subjects, FROZEN) == 0
     baseline, candidate = _chars(subjects, FROZEN)
     reduction = 1 - candidate / baseline
-    assert reduction == pytest.approx(0.318, abs=0.005)
+    assert reduction == pytest.approx(0.330, abs=0.005)
     assert reduction >= 0.25
