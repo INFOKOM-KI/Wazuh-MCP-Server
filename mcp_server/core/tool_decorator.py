@@ -14,7 +14,8 @@ Usage:
     async def blueteam_my_tool(params: MyInput) -> str:
 The decorator applies: audit -> call -> catch BlueTeamMCPError -> redact -> serialize
 (TOON when response_format="toon", else JSON for non-strings) -> truncate.
-The original function signature is preserved so FastMCP generates the correct tool schema.
+The original signature is preserved so the tool keeps taking its input model;
+``BlueTeamFastMCP`` (``tool_schema.py``) flattens it into one argument per field at registration.
 """
 from __future__ import annotations
 import functools
@@ -114,7 +115,7 @@ def blueteam_tool(
         ann.update(annotations)
 
     def decorator(func):
-        # Snapshot the original signature so FastMCP generates the correct schema.
+        # Keep the declared signature so the wrapper still accepts the input model.
         try:
             _sig = inspect.signature(func)
         except (ValueError, TypeError):
@@ -202,7 +203,7 @@ def blueteam_tool(
                 if begin is not None and begin.capture is not None:
                     memory_engine.reset_outcome(begin.capture.outcome_token)
 
-        # Preserve the original signature for FastMCP schema generation.
+        # Restore the declared signature; the wrapper's own is (*args, **kwargs).
         if _sig is not None:
             wrapper.__signature__ = _sig
 

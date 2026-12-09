@@ -26,7 +26,7 @@ logging.basicConfig(
 logger = logging.getLogger("blue_team_mcp")
 
 # FastMCP instance - needs host/port before anything else
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+from mcp_server.core.tool_schema import BlueTeamFastMCP  # noqa: E402
 
 _SERVER_NAME = os.environ.get("BLUE_TEAM_MCP_SERVER_NAME", "blue_team_mcp").strip().lower()
 if os.environ.get("BLUE_TEAM_MCP_SERVER_NAME", "").strip() and os.environ.get("BLUE_TEAM_MCP_SERVER_NAME", "").strip() != _SERVER_NAME:
@@ -34,8 +34,8 @@ if os.environ.get("BLUE_TEAM_MCP_SERVER_NAME", "").strip() and os.environ.get("B
 
 _MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
 _MCP_PORT = int(os.environ.get("MCP_PORT", "8000"))
-mcp = FastMCP(_SERVER_NAME, host=_MCP_HOST, port=_MCP_PORT,
-              json_response=False, stateless_http=False)
+mcp = BlueTeamFastMCP(_SERVER_NAME, host=_MCP_HOST, port=_MCP_PORT,
+                      json_response=False, stateless_http=False)
 
 # Configuration bootstrap - called once at import time.
 # Raises ConfigurationError on fatal issues (missing Indexer URL, etc.).

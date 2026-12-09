@@ -39,7 +39,7 @@ async def test_tool_failure_sets_iserror_true():
         async with ClientSession(read, write) as session:
             await session.initialize()
             res = await session.call_tool(
-                "blueteam_ioc_search", {"params": {"ip": "185.220.101.49"}}
+                "blueteam_ioc_search", {"ip": "185.220.101.49"}
             )
 
     assert res.isError is True, "a hard tool failure must not be reported as success"
@@ -54,6 +54,6 @@ async def test_successful_tool_is_not_an_error():
     async with stdio_client(_server_params()) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            res = await session.call_tool("blueteam_metrics", {"params": {}})
+            res = await session.call_tool("blueteam_metrics", {})
 
     assert res.isError is False

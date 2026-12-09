@@ -57,7 +57,8 @@ def test_a_deferred_tool_registers_instead_of_raising_a_pydantic_error():
 
         registered = mcp._tool_manager._tools.get(name)
         assert registered is not None, "the tool did not register"
-        assert "params" in registered.parameters["properties"]
+        # Flattened at registration: the schema property is the model's field.
+        assert "value" in registered.parameters["properties"]
     finally:
         if name in mcp._tool_manager._tools:
             mcp._tool_manager.remove_tool(name)

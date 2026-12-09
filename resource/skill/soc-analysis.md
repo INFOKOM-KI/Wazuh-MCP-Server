@@ -35,9 +35,9 @@ Correct pattern, every time:
 Do NOT: skip the tool, invent a different tool name, or report the tool as
 broken. Always re-invoke once after the signature comes back.
 
-Every tool takes a single `params` object; there is no flat form. A call shaped
-`{"query": ...}` fails with `Instance does not have required property "params"`,
-so wrap it: `{"params": {"query": "ssh brute force"}}`.
+Every tool takes its arguments flat. Unknown names, including a `params` wrapper,
+fail with `Extra inputs are not permitted`: pass the field names the signature
+lists at the top level, as in `{"query": "ssh brute force"}`.
 
 ## 1. Tool taxonomy (grouped by SOC function)
 
