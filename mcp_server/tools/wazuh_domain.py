@@ -318,13 +318,13 @@ async def wazuh_domain_lookup(params: WazuhDomainLookupInput) -> str:
     """Search Wazuh alerts for a specific domain name.
 
     Queries the structured ``data.domain`` field (boosted) and also searches
-    ``full_log`` for the params.domain as a phrase.
+    ``full_log`` for the domain as a phrase.
 
     **Two modes**:
 
     - **Single-page** (default, ``params.max_scanned`` not set): Returns one page of
-      results with a ``next_cursor``.  Call repeatedly with the params.cursor to manually
-      iterate through all pages.
+      results with a ``next_cursor``.  Call repeatedly with ``cursor`` set to that value
+      to iterate through all pages.
     - **Full-scan** (set ``params.max_scanned`` to an integer ≥1000): Auto-paginates
       internally across ALL matching pages and returns an aggregated summary
       (global top IPs, top rule groups, top rules).  Set ``params.max_scanned`` high

@@ -268,7 +268,6 @@ def _check_request_shape(method: str, kw: dict) -> None:
             f"remove {', '.join(rejecting)}, or use POST")
 
 
-# API call
 async def _api_call(method: str, url: str, *, client_name: str | None = None, verify: bool = True,
                     max_retries: int = 1, max_response_bytes: int | None = None,
                     backoff: float = 0.2, **kw) -> httpx.Response:

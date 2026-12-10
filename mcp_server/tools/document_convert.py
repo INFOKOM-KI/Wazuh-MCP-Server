@@ -212,7 +212,6 @@ def _extract_output(rendered: Any, fmt: str) -> str:
         if callable(dump):
             return json.dumps(dump(), indent=2, ensure_ascii=False)
         return text_from_rendered(rendered)[0]
-    # chunks
     chunks = getattr(rendered, "chunks", None)
     if chunks:
         lines: list[str] = []

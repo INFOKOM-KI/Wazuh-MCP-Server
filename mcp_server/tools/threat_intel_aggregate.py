@@ -550,7 +550,6 @@ def _publish_memory_outcome(output: TIQueryOutput, body: str, published) -> None
         records_returned=output.providers_ok))
 
 
-# MCP Tool
 @mcp.tool(
     name="blueteam_threat_intel_aggregate",
     annotations={"readOnlyHint": True, "destructiveHint": False,

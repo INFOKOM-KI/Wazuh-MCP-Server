@@ -29,11 +29,11 @@ async def blueteam_read_auth_log(params: LogInput) -> str:
 
     Args:
         params.lines (int): How many tail lines to read (default 200, max 2000)
-        params.grep (str, optional): Filter to params.lines containing this pattern
-        params.bypass_redaction: When true, skip PII/credential redaction for audit investigations.
+        params.grep (str, optional): Filter to lines containing this pattern
+        params.bypass_redaction (bool): When true, skip PII/credential redaction for audit investigations.
 
     Returns:
-        str: Matching log params.lines or error JSON
+        str: Matching log lines or error JSON
     """
     _audit_log("blueteam_read_auth_log", {"lines": params.lines})
     log_path = "/var/log/auth.log"

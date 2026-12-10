@@ -1052,7 +1052,6 @@ async def blueteam_investigate_ip(params: InvestigateIpInput) -> str:
         lines.append(f"- 🟢 Low (L1-4): {sev.get('low', 0):,}")
         lines.append("")
 
-    # Top rules
     top_rules = s_aggs.get("top_rules", {}).get("buckets", [])
     if top_rules:
         lines.append("## Top Rules")
@@ -1075,7 +1074,6 @@ async def blueteam_investigate_ip(params: InvestigateIpInput) -> str:
             lines.append(f"`{ts}` {count:>5,} {bar}")
         lines.append("")
 
-    # Geo
     geo_buckets = g_aggs.get("by_country", {}).get("buckets", [])
     if geo_buckets:
         lines.append("## Top Countries")
