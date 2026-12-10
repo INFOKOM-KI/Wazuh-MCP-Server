@@ -1329,7 +1329,7 @@ The scan answers only when a body was read: `verdict="UNKNOWN"` with
 | `blueteam_wazuh_get_rules` / `blueteam_wazuh_get_rule_files` / `blueteam_wazuh_get_rule_file_content` | Ruleset files and their content |
 | `blueteam_wazuh_get_decoders` / `blueteam_wazuh_get_groups` | Decoders and rule groups |
 | `blueteam_wazuh_get_security_events` / `blueteam_wazuh_manager_logs` / `blueteam_wazuh_get_cluster_nodes` | Security events, manager logs, cluster nodes |
-| `blueteam_metrics` | Prometheus metrics |
+| `blueteam_metrics` | Prometheus metrics, and a per-tool `response_size` section: cumulative counters, exact process-lifetime maxima, and two bucket histograms (before and after truncation) |
 | `blueteam_playbook_run` | run a named playbook workflow |
 | `blueteam_export_report` | export DOCX/XLSX/PPTX via officecli, or a LaTeX `.tex` + `.bib` manuscript. LaTeX mode resolves `{{C-001}}` tokens only from claims with `citable: true`; an unknown or non-citable claim fails the render with its reason. Writes files, never compiles |
 | `blueteam_stix_export` | write a STIX 2.1 bundle for a peer CSIRT (identity + TLP marking + report + indicators + `indicates` relationships). Disabled unless the operator enables egress; internal values are DROPPED, never masked |
@@ -1371,7 +1371,7 @@ Read `_nested_validation` in every response. `enforced` with an empty `problems`
 |---|---|
 | `wazuh://rules/taxonomy` | Wazuh rule taxonomy: rule IDs grouped by category/groups |
 | `wazuh://mitre/attack` | MITRE ATT&CK tactic/technique mapping (feeds 3-Sum Engine A) |
-| `metrics://prometheus` | Server telemetry (tool-call counters, timings) in Prometheus text format |
+| `metrics://prometheus` | Server telemetry in Prometheus 0.0.4 exposition text. An MCP resource, not an HTTP `/metrics` endpoint: read it over the authenticated JSON-RPC transport, so retrieving it needs an MCP-aware collector |
 | `metrics://prometheus/json` | Same telemetry as a JSON snapshot |
 
 When the client cannot read a resource, the tool equivalents cover the same need:
@@ -1379,6 +1379,13 @@ When the client cannot read a resource, the tool equivalents cover the same need
 technique per call) for the ATT&CK tactic-to-category mapping, and `blueteam_metrics` for the
 server telemetry snapshot. A resource the client does not expose is a client capability gap,
 not a server outage.
+
+`blueteam_metrics(response_format="json")` also reports `response_size`: per tool, the call
+count, characters before and after truncation, the exact largest response of the process, and
+fixed bucket histograms. Use it to see which tools are filling the context window. The values
+are characters, not tokens; a percentile is the upper bound of its bucket, and one landing in
+the overflow bucket reports that instead of a number. These counters cover the current process
+only, and reset when the server restarts.
 
 ## 2. Standard investigation workflows
 

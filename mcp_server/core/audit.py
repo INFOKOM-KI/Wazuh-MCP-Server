@@ -276,6 +276,7 @@ def _truncate_if_needed(text: str, *, bypass: bool = False, params: Any = None,
     """Cap response at CHARACTER_LIMIT. When bypass=True, prepends forensic warning.
     params.forensic_full_output returns the full response when the gate is open.
     An over-limit non-JSON body is replaced by a complete size notice, never sliced."""
+    metrics.note_response_chars(len(text))
     forensic_full = _resolve_forensic_full_output(params)
     if bypass:
         banner = "⚠️ UNREDACTED - FORENSIC USE ONLY. Contains PII/internal IP.\n"
@@ -309,6 +310,7 @@ def _truncate_if_needed(text: str, *, bypass: bool = False, params: Any = None,
             except Exception:
                 pass
         return text
+    metrics.note_response_truncation()
     if text.lstrip()[:1] in ("{", "["):
         try:
             json.loads(text)

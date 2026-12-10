@@ -1074,6 +1074,54 @@ export BLUETEAM_CAPTURE_DIR="/tmp"
 
 Replace placeholders with the organization's official inventory. Do not put third-party IPs/domains on an allowlist unless authorization and the testing scope explicitly cover them.
 
+### 13.12 Response-size telemetry collection (optional, runs outside the server)
+
+`scripts/collect_response_metrics.py` periodically reads response-size counters from the running server and writes them to daily gzip JSONL files. It is a separate process: it is not a background worker inside the server, it adds no HTTP route, and it stores no payload: only a tool name, character counts and fixed histogram buckets.
+
+**Configuration.** The data directory has no default. The collector refuses to start until an absolute path is set, and never falls back to `/var/lib`, `/tmp` or a home directory.
+
+```bash
+export BLUETEAM_METRICS_COLLECTOR_DATA_DIR="/data/monitoring/wazuh-mcp-metrics"  # required, absolute
+export BLUETEAM_METRICS_COLLECTOR_ENDPOINT="http://127.0.0.1:8000/mcp"          # required
+export BLUETEAM_METRICS_COLLECTOR_INTERVAL="60"          # seconds between collections
+export BLUETEAM_METRICS_COLLECTOR_TIMEOUT="10"           # per-request timeout
+export BLUETEAM_METRICS_COLLECTOR_RETENTION_DAYS="14"    # daily files older than this are pruned
+```
+
+**How the collector finds `config.env`.** It does not inherit the server's environment and it does not search for the file. Pass the path explicitly:
+
+```bash
+/opt/blue-team-mcp/venv/bin/python scripts/collect_response_metrics.py \
+    --config /opt/blue-team-mcp/config.env --check
+```
+
+`--check` validates the configuration and prints the resolved settings without touching the filesystem. The data directory is created, at mode `0700`, only when collection actually starts. Files are written `0600`.
+
+The file is parsed as `KEY=VALUE` data, never sourced or evaluated, so a `config.env` containing shell syntax cannot execute anything.
+
+**Credential.** The same `MCP_API_KEY` the server uses; there is no second credential name. A read-only key is enough. The server applies a write scope only to `tools/call`, never to `resources/read`, so a key issued with `MCP_API_KEY_SCOPES=wazuh:read` can read `metrics://prometheus/json`. The collector takes the key from `MCP_API_KEY` in `config.env`, or from `MCP_API_KEY` in its own environment. It never appears on the command line, in the state file, in the JSONL records, or in the logs.
+
+**Timeout.** `BLUETEAM_METRICS_COLLECTOR_TIMEOUT` bounds the whole exchange, not just the socket read. The MCP transport's own timeout does not cap the wait for a first response: a listener that accepts and stays silent held a cycle for five minutes during testing. The collector therefore wraps the entire initialize-and-read in its own deadline and reports `timed out after Ns` when it fires.
+
+**Scheduling.** One collection per minute, from cron or a systemd timer:
+
+```bash
+# /etc/cron.d/blue-team-mcp-metrics
+* * * * * mcp-user /opt/blue-team-mcp/venv/bin/python \
+  /opt/blue-team-mcp/scripts/collect_response_metrics.py \
+  --config /opt/blue-team-mcp/config.env --once
+```
+
+**Overlapping runs.** One collector instance per data directory. It takes a non-blocking `flock` on `.collector.lock` for the life of the process, and a second invocation exits `0` printing `{"status": "skipped", "reason": "another collector instance holds the lock"}` without writing anything. Overlap is expected when a cycle runs long, so it is not reported as an error. The lock is released by the kernel when the process ends, including after an exception, and the lock file is never written to.
+
+**A torn daily file.** If the process dies mid-write, the last gzip member can be incomplete. Reading keeps every record that completed before the damage and reports the file under `integrity.problems` in `--report`. The next append repairs that day first, rewriting the file down to its intact records and then appending, because gzip reading stops at a damaged member and anything written after it would otherwise be unreachable. Repair prints `repaired <file>: truncated gzip after N record(s); kept N` on stderr. Completed records are never discarded; only the incomplete tail is.
+
+**Crash recovery.** The daily JSONL is the auditable source; `state.json` is only a checkpoint. Each record carries a `record_id` derived from its timestamp, process instance and kind, and an append is idempotent on that identity. If the collector dies between writing a snapshot and updating its checkpoint, the next start rebuilds the baseline from the last recorded snapshot and says so on stderr; it never resets silently. A missing checkpoint is rebuilt the same way. A corrupt checkpoint is ignored in favour of the records, because the records are what the report reads.
+
+**Reading the data.** `--report` aggregates every daily file and prints per-tool totals, exact maxima, bucket-approximated median and p95, truncation rates, and a coverage block listing expected versus observed cycles, every gap and every process restart. `expected_cycles` and `observed_cycles` differ whenever the collector was down or the server restarted between collections, and a day containing a gap is reported as incomplete rather than complete.
+
+These are character counts, not tokens: no tokenizer is installed, so no token figure is produced anywhere in this path. Percentiles are the upper bound of the histogram bucket that contains the requested rank, so they are approximate to the bucket width; a percentile landing in the overflow bucket reports the limitation instead of an estimate.
+
 ## 14. CPU/offline environment variables set by the installer
 
 `setup.sh` synchronizes thread settings to `config.env` and `.env` to limit CPU usage by model pools:

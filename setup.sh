@@ -995,6 +995,16 @@ config_template() {
 # Path restrictions (defaults shown)
 # export BLUETEAM_ALLOWED_PATHS="/var:/etc:/home:/opt:/usr"
 # export BLUETEAM_CAPTURE_DIR="/tmp"
+
+# Response-size telemetry collector (scripts/collect_response_metrics.py).
+# Runs OUTSIDE this server process. The data directory has no default on purpose:
+# the operator chooses an absolute path the collector may write to, and the collector
+# refuses to start until one is set. It never falls back to /var/lib or a home directory.
+# export BLUETEAM_METRICS_COLLECTOR_DATA_DIR=""        # required, absolute, e.g. /data/monitoring/wazuh-mcp-metrics
+# export BLUETEAM_METRICS_COLLECTOR_ENDPOINT=""        # required, e.g. http://127.0.0.1:8000/mcp
+# export BLUETEAM_METRICS_COLLECTOR_INTERVAL="60"      # seconds between collections
+# export BLUETEAM_METRICS_COLLECTOR_TIMEOUT="10"       # per-request timeout, seconds
+# export BLUETEAM_METRICS_COLLECTOR_RETENTION_DAYS="14"  # daily files older than this are pruned
 CONFIGEOF
 }
 

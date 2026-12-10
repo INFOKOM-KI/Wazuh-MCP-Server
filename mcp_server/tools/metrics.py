@@ -24,8 +24,11 @@ async def prometheus_metrics() -> str:
       - blue_team_mcp_rate_limit_hits_total
       - blue_team_mcp_attacker_registry_entries     - gauge
       - blue_team_mcp_ioc_store_entries             - gauge
-    Consumable directly by Prometheus (text/plain; version=0.0.4) or via the
-    JSON snapshot at `metrics://prometheus/json`.
+    This is an MCP **resource**, read over the authenticated JSON-RPC transport with
+    `resources/read`. It is not an HTTP endpoint: the server mounts only `/mcp`, so a
+    conventional Prometheus `scrape_config` cannot poll it. Retrieval and persistence
+    need an MCP-aware collector, or the JSON snapshot at `metrics://prometheus/json`.
+    The body itself is valid Prometheus 0.0.4 exposition text once fetched.
     """
     return render_prometheus()
 

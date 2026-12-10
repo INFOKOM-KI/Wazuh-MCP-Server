@@ -19,6 +19,8 @@ from mcp.server.fastmcp.tools.base import find_context_parameter
 from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
 from pydantic import BaseModel
 
+from mcp_server.core import metrics
+
 # An undeclared argument must fail, not vanish. The input models say ``extra="forbid"``;
 # after flattening, the model FastMCP generates is what validates.
 ArgModelBase.model_config = {**ArgModelBase.model_config, "extra": "forbid"}
@@ -84,6 +86,50 @@ def flatten_model_param(func: Callable[..., Any]) -> Callable[..., Any]:
     return flattened
 
 
+def measure_response_size(func: Callable[..., Any], tool_name: str) -> Callable[..., Any]:
+    """Wrap a registered tool so each response is measured exactly once.
+
+    Measurement sits here rather than in ``_truncate_if_needed`` because 34 registered
+    tools never reach that function: ``host_forensics`` returns log text and
+    ``wazuh_export`` returns raw JSONL without it. Every tool does pass through
+    ``add_tool``, so this is the only point that covers the whole surface.
+
+    The response is returned untouched and exceptions propagate unchanged. Only the
+    tool name and character counts are recorded, never the payload.
+
+    Args:
+        func: The tool callable as it will be registered.
+        tool_name: Registry name, used as the metric label.
+
+    Returns:
+        A wrapped callable with the original signature and docstring.
+    """
+    label = str(tool_name or getattr(func, "__name__", "unknown"))[:64]
+
+    @functools.wraps(func)
+    async def measured(*args: Any, **kwargs: Any) -> Any:
+        token = metrics.begin_response_probe()
+        try:
+            result = await func(*args, **kwargs)
+        except BaseException:
+            metrics.end_response_probe(token)
+            raise
+        probe = metrics.end_response_probe(token)
+        # A non-string return still costs context once serialised, so its repr counts.
+        size = len(result) if isinstance(result, str) else len(str(result))
+        metrics.record_response_size(label, probe["chars_in"] or size, size,
+                                     probe["truncated"])
+        return result
+
+    try:
+        measured.__signature__ = inspect.signature(func)
+    except (NameError, TypeError, ValueError):
+        pass
+    if getattr(func, _FLATTENED_ATTR, False):
+        setattr(measured, _FLATTENED_ATTR, True)
+    return measured
+
+
 class BlueTeamFastMCP(FastMCP):
     """FastMCP that advertises tool arguments flat.
 
@@ -92,4 +138,5 @@ class BlueTeamFastMCP(FastMCP):
     """
 
     def add_tool(self, fn: Any, **kwargs: Any) -> None:
-        super().add_tool(flatten_model_param(fn), **kwargs)
+        name = kwargs.get("name") or getattr(fn, "__name__", "unknown")
+        super().add_tool(measure_response_size(flatten_model_param(fn), name), **kwargs)
