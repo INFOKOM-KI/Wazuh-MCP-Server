@@ -40,6 +40,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from mcp_server.core.attacker_registry import ANALYST_SOURCES, attacker_ioc_source
 from mcp_server.core.config import config
 from mcp_server.core.false_positive_kb import is_false_positive
+from mcp_server.core.memory_engine import generic_partitions
 from mcp_server.core.query_norm import query_for_retrieval
 from mcp_server.core.rerank import rerank_hits
 from mcp_server.core import rag_store
@@ -63,7 +64,7 @@ logger = logging.getLogger("blue_team_mcp.fp_validator_graph")
 # Corpus statuses that mean "we never actually looked", as opposed to
 # "no_corpus" which means we did look and it was empty. The distinction is what
 # separates insufficient_evidence from validation_incomplete.
-_NOT_SEARCHED = ("disabled",)
+_NOT_SEARCHED = ("disabled", "scope_required")
 
 
 class FPValidatorState(TypedDict, total=False):
@@ -153,9 +154,23 @@ async def assemble_evidence(state: FPValidatorState) -> dict:
                 "errors": ["evidence: RAG store not configured"],
                 "steps": ["evidence: corpus skipped, store disabled"]}
 
+    # The false-positive knowledge base is a generic corpus, so it is read the same way
+    # a generic query reads one: the caller's derived partition plus the legacy bucket.
+    # Case records are excluded because they need their own scope, and this validator
+    # has no case id to supply.
+    partitions = generic_partitions()
+    if partitions is None:
+        evidence["corpus_status"] = "scope_required"
+        return {"evidence": evidence, "corpus_status": "scope_required", "hits": [],
+                "degraded": True,
+                "errors": ["evidence: no identity to scope the corpus read"],
+                "steps": ["evidence: corpus skipped, no partition scope"]}
+
     text = query_for_retrieval(state.get("description") or indicator)
     top_k = state.get("top_k", 10)
-    ok, result = await _timed(rag_store.query(text, top_k=top_k), "fp_retrieve")
+    ok, result = await _timed(
+        rag_store.query(text, top_k=top_k, partitions=partitions,
+                        exclude_sources=["cases"]), "fp_retrieve")
     if not ok:
         evidence["corpus_status"] = "timeout"
         return {"evidence": evidence, "corpus_status": "timeout", "hits": [],

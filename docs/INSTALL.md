@@ -930,6 +930,10 @@ export BLUETEAM_RAG_QUERY_NORMALIZE="false"
 - `VECTOR_WEIGHT=1.0` means vector-only retrieval; values below `1.0` mix in lexical scores according to the project's logic.
 - `PARENT_CHILD` and `QUERY_NORMALIZE` are retrieval options that are disabled by default. Test retrieval quality on representative data before enabling them.
 
+Access model. Retrieval is scoped to the security partition derived from the authenticated caller plus the transitional `default` bucket, and the filter is applied before scoring. A generic query never returns case records; those need `case_id`, and asking for `sources=["cases"]` without one returns `case_scope_required`. A caller with no authenticated identity gets `generic_scope_required` rather than the whole corpus. `default` holds PDF and pre-partition corpora, so it is a legacy location and not a boundary: this is single-team scoping for the shared-key deployment, not multi-tenant isolation, and anything written to `default` is readable by any identity-bound caller.
+
+Rebuilding the case index requires an authenticated HTTP caller holding `wazuh:write`, the same rule Investigation Memory writes follow above. `BLUETEAM_STDIO_PRINCIPAL` does not grant it, because a stdio identity is read-only. Both derived corpora (`cases`, `false_positives`) are replaced inside one transaction, so a failed embed or insert leaves the previous rows in place; a replacement also refuses when the label holds a partition outside the caller's target and `default`. Run `blueteam_rag_ingest` again after editing cases or replacing a PDF, because nothing invalidates the index automatically.
+
 Reranker settings:
 
 ```bash

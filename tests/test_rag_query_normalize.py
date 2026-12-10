@@ -48,6 +48,10 @@ def _setup(tmp_path, **over):
     config.rag.max_candidates = 100
     config.rag.parent_child = False
     config.rag.query_normalize = False
+    # Set directly, not through monkeypatch: one test calls monkeypatch.undo() between
+    # arms, which would otherwise drop the scope the tool needs to retrieve at all.
+    config.memory.data_namespace = "test-ns"
+    config.memory.tenant_id = "default"
     for key, value in over.items():
         setattr(config.rag, key, value)
     rag_store._embedder = _StubEmbedder()
@@ -72,6 +76,29 @@ def _reset():
     rag_store._cache_stats = None
 
 
+@pytest.fixture(autouse=True)
+def rag_identity(monkeypatch):
+    """Retrieval is partition-scoped, so the tool needs a caller. T2 shape: one shared
+    HTTP key holding read and write."""
+    import hashlib
+    from mcp_server.core import server_auth
+    from mcp_server.core.config import config
+
+    identity = server_auth.CallerIdentity(
+        principal_hash=hashlib.sha256(b"analyst-a").hexdigest(),
+        scopes=frozenset({server_auth.READ_SCOPE, server_auth.WRITE_SCOPE}),
+        authenticated=True)
+    token_caller = server_auth.set_caller(identity)
+    token_transport = server_auth.set_transport(server_auth.HTTP_TRANSPORT)
+    monkeypatch.setattr(config.memory, "data_namespace", "test-ns")
+    monkeypatch.setattr(config.memory, "tenant_id", "default")
+    try:
+        yield
+    finally:
+        server_auth.reset_transport(token_transport)
+        server_auth.reset_caller(token_caller)
+
+
 def _run(coro):
     return asyncio.run(coro)
 
@@ -84,7 +111,7 @@ def _record(monkeypatch):
     """
     seen: dict = {}
 
-    async def fake_query(text, top_k=None, sources=None):
+    async def fake_query(text, top_k=None, sources=None, **scope):
         seen["rag_store"] = text
         return ([{"id": "h1", "source": "cases", "seq": 0, "meta": {},
                   "text": "alpha webshell 203.0.113.9", "vector_score": 0.9,
@@ -246,7 +273,7 @@ def test_a_real_query_still_finds_the_corpus(tmp_path):
     """End to end with no mocks, so the flag cannot hide a broken pipeline."""
     _setup(tmp_path, query_normalize=True)
     _run(rag_kb.blueteam_rag_ingest.__wrapped__(
-        rag_kb.RagIngestInput(source="text", label="cases",
+        rag_kb.RagIngestInput(source="text", label="knowledge",
                               texts=["alpha webshell upload"])))
     payload = _ask("alpha webshell", vector_weight=1.0, rerank=False)
     assert payload["returned"] >= 1
@@ -257,7 +284,7 @@ def test_a_real_query_still_finds_the_corpus(tmp_path):
 def test_fp_validator_keeps_the_raw_input_when_the_flag_is_off(tmp_path, monkeypatch):
     seen: dict = {}
 
-    async def fake_query(text, top_k=None, sources=None):
+    async def fake_query(text, top_k=None, sources=None, **scope):
         seen["text"] = text
         return [], "no_corpus"
 
@@ -270,7 +297,7 @@ def test_fp_validator_keeps_the_raw_input_when_the_flag_is_off(tmp_path, monkeyp
 def test_fp_validator_receives_the_normalized_input_when_the_flag_is_on(tmp_path, monkeypatch):
     seen: dict = {}
 
-    async def fake_query(text, top_k=None, sources=None):
+    async def fake_query(text, top_k=None, sources=None, **scope):
         seen["text"] = text
         return [], "no_corpus"
 
@@ -283,7 +310,7 @@ def test_fp_validator_receives_the_normalized_input_when_the_flag_is_on(tmp_path
 def test_fp_validator_indicator_fallback_is_normalized_too(tmp_path, monkeypatch):
     seen: dict = {}
 
-    async def fake_query(text, top_k=None, sources=None):
+    async def fake_query(text, top_k=None, sources=None, **scope):
         seen["text"] = text
         return [], "no_corpus"
 

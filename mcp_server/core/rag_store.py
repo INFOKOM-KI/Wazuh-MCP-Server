@@ -40,10 +40,10 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Optional
+from typing import Collection, Optional
 from mcp_server.core import term_sim
 from mcp_server.core.config import config
-from mcp_server.core.exceptions import MigrationError
+from mcp_server.core.exceptions import BlueTeamMCPError, MigrationError
 from mcp_server.core.rerank import _sha256_file
 
 logger = logging.getLogger("blue_team_mcp.rag_store")
@@ -292,18 +292,145 @@ def _write_rows(rows: list[tuple]) -> tuple[int, int]:
                 break
             kept.extend(group)
         if kept:
-            conn.executemany(
-                "INSERT OR REPLACE INTO chunks "
-                "(id, source, seq, text, meta, model, dim, vec, created_at, parent_id, "
-                "is_parent, partition, policy_fingerprint) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                kept,
-            )
+            conn.executemany(_INSERT_SQL, kept)
             conn.commit()
     # Owner only: the corpus holds attacker IOC and internal hostnames.
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
     return len(kept), max(0, len(rows) - len(kept))
+
+
+_INSERT_SQL = ("INSERT OR REPLACE INTO chunks "
+               "(id, source, seq, text, meta, model, dim, vec, created_at, parent_id, "
+               "is_parent, partition, policy_fingerprint) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+
+
+class SourceReplacementError(BlueTeamMCPError):
+    """A source replacement was refused or failed. The connection is rolled back
+    first, so the previous source records are still there."""
+
+
+def clear_matrix_cache() -> None:
+    """Drop the cached score matrix so the next query re-reads the file.
+
+    Belt to the key's braces: ``_db_fingerprint`` already notices the commit, and this
+    releases the matrix as soon as a replacement finishes rather than waiting for the
+    next query to reject a stale key. Taking the same lock as ``_load_matrix`` means a
+    load in flight finishes and publishes before this clears what it published, so the
+    next query cannot match a matrix built from the pre-commit dataset."""
+    global _cache_key, _cache_rows, _cache_matrix, _cache_stats
+    with _cache_lock:
+        _cache_key = None
+        _cache_rows = None
+        _cache_matrix = None
+        _cache_stats = None
+
+
+def _rows_for_docs(docs: list[dict], matrix, now: float) -> list[tuple]:
+    """Turn prepared documents into insert rows. Shared by the incremental and the
+    replacement write paths so their id derivation cannot drift apart."""
+    grouped = config.rag.parent_child
+    rows: list[tuple] = []
+    for i, doc in enumerate(docs):
+        source = str(doc.get("source", ""))
+        seq = int(doc.get("seq", i))
+        text = doc["text"]
+        # A parent with no doc_key has no stable id and would collide with any other
+        # parent that is also missing one, so it is written as an ordinary chunk row instead.
+        doc_key = str(doc.get("doc_key") or "") if grouped else ""
+        is_parent = 1 if (grouped and doc.get("is_parent") and doc_key) else 0
+        if is_parent:
+            row_id, parent_id = _parent_id(source, doc_key), ""
+        else:
+            row_id = _chunk_id(source, seq, text)
+            parent_id = _parent_id(source, doc_key) if doc_key else ""
+        rows.append((
+            row_id, source, seq, text,
+            json.dumps(doc.get("meta") or {}, ensure_ascii=False),
+            config.rag.model, int(matrix.shape[1]), matrix[i].tobytes(), now,
+            parent_id, is_parent,
+            str(doc.get("partition") or "default"),
+            str(doc.get("policy") or ""),
+        ))
+    return rows
+
+
+async def replace_source_documents(source: str, docs: list[dict], *,
+                                   allowed_partitions: Collection[str]
+                                   ) -> tuple[int, int]:
+    """Replace every chunk carrying ``source`` inside one transaction.
+
+    Embedding happens first and outside the transaction, so a dead embedder never
+    reaches the delete. The delete and the insert then run on one connection under
+    ``BEGIN IMMEDIATE``: the replacement either lands whole or the previous rows are
+    left exactly as they were.
+
+    ``allowed_partitions`` is the guard. The delete is by source label and spans every
+    partition, so an existing partition outside this set refuses the replacement
+    before anything is removed.
+
+    Returning ``(inserted, deleted)`` on success. Raises ``SourceReplacementError``
+    on an unavailable embedder, a foreign partition, or a cap overflow, having rolled
+    back first.
+    """
+    if not docs:
+        return 0, 0
+    if not config.rag.enabled or not _db_path():
+        return 0, 0
+
+    matrix, status = await embed_texts([doc["text"] for doc in docs])
+    if matrix is None:
+        raise SourceReplacementError(
+            f"RAG embedder unavailable, nothing was deleted for {source!r} ({status}). "
+            "The existing index is unchanged.")
+    rows = _rows_for_docs(docs, matrix, time.time())
+
+    def _transaction() -> tuple[int, int]:
+        path = _db_path()
+        with contextlib.closing(sqlite3.connect(path, timeout=30.0)) as conn:
+            # Explicit transaction control: the default isolation level would commit
+            # the delete on its own and leave a failed replacement half-applied.
+            conn.isolation_level = None
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            _ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT partition FROM chunks WHERE source = ?", (source,))}
+                unexpected = sorted(existing - set(allowed_partitions))
+                if unexpected:
+                    raise SourceReplacementError(
+                        f"refusing to replace source {source!r}: existing partitions "
+                        f"{unexpected} are outside {sorted(allowed_partitions)}. The "
+                        "delete is by source label and would remove rows this "
+                        "replacement was not scoped for. Nothing was deleted.")
+                used = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                replaced = conn.execute(
+                    "SELECT COUNT(*) FROM chunks WHERE source = ?", (source,)).fetchone()[0]
+                cap = config.rag.max_chunks
+                projected = used - replaced + len(rows)
+                if projected > cap:
+                    raise SourceReplacementError(
+                        f"refusing to replace source {source!r}: {projected} rows would "
+                        f"exceed BLUETEAM_RAG_MAX_CHUNKS={cap}. Nothing was deleted. "
+                        "Raise the cap or reduce the corpus.")
+                conn.execute("DELETE FROM chunks WHERE source = ?", (source,))
+                conn.executemany(_INSERT_SQL, rows)
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        # Owner only: the corpus holds attacker IOC and internal hostnames.
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+        return len(rows), replaced
+
+    inserted, deleted = await asyncio.to_thread(_transaction)
+    clear_matrix_cache()
+    return inserted, deleted
 
 
 def _build_stats(rows: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
@@ -323,15 +450,41 @@ def _build_stats(rows: list[dict]) -> tuple[dict[str, int], dict[str, int]]:
     return tf, df
 
 
+def _db_fingerprint(path: str) -> tuple:
+    """State that changes when SQLite commits.
+
+    In WAL mode a commit appends to the ``-wal`` sidecar and leaves the database
+    file's own mtime and size untouched, so a key built from the main file alone
+    would keep serving a stale matrix for the whole life of the process. The sidecar
+    is absent after a checkpoint, which is why a missing file reads as zeros rather
+    than raising: the key still differs from the pre-checkpoint one.
+    """
+    stat = os.stat(path)
+    fingerprint = [stat.st_mtime_ns, stat.st_size]
+    try:
+        wal = os.stat(path + "-wal")
+        fingerprint.extend((wal.st_mtime_ns, wal.st_size))
+    except OSError:
+        fingerprint.extend((0, 0))
+    return tuple(fingerprint)
+
+
 def _load_matrix(model: str, sources: Optional[list[str]],
                  partitions: Optional[list[str]] = None,
                  policies: Optional[list[str]] = None,
                  include_analysis: bool = False,
-                 analysis_only: bool = False):
+                 analysis_only: bool = False,
+                 case_ids: Optional[list[str]] = None,
+                 exclude_sources: Optional[list[str]] = None):
     """Return ``(matrix, rows)`` for ``model``, cached across queries.
 
     ``partitions`` is applied in SQL, before the matrix exists, so an unauthorized
     row is never scored rather than being filtered out of a ranked result.
+    ``case_ids`` narrows a case query the same way, and is scored-relevant just like
+    ``partitions``: it **must** stay in ``key`` below, or a query for one case reuses
+    the matrix built for another. ``exclude_sources`` removes corpus labels from a
+    generic read, so a source that needs its own scope cannot be reached by a query
+    that simply omitted it.
     """
     global _cache_key, _cache_rows, _cache_matrix, _cache_stats
     import numpy as np
@@ -339,9 +492,10 @@ def _load_matrix(model: str, sources: Optional[list[str]],
     path = _db_path()
     if not os.path.exists(path):
         return None, []
-    key = (path, os.stat(path).st_mtime_ns, model, tuple(sources or ()),
+    key = (path, *_db_fingerprint(path), model, tuple(sources or ()),
            tuple(sorted(partitions or ())), tuple(sorted(policies or ())),
-           bool(include_analysis), bool(analysis_only))
+           bool(include_analysis), bool(analysis_only),
+           tuple(sorted(case_ids or ())), tuple(sorted(exclude_sources or ())))
     with _cache_lock:
         if _cache_key == key and _cache_matrix is not None:
             return _cache_matrix, _cache_rows
@@ -365,6 +519,15 @@ def _load_matrix(model: str, sources: Optional[list[str]],
         if policies:
             sql += f" AND policy_fingerprint IN ({','.join('?' * len(policies))})"
             args.extend(policies)
+        if case_ids:
+            # Bound, not interpolated. A row whose meta is absent or not JSON yields
+            # NULL from json_extract and drops out, which is the fail-closed direction.
+            sql += (" AND json_extract(meta, '$.case_id') IN ("
+                    f"{','.join('?' * len(case_ids))})")
+            args.extend(case_ids)
+        if exclude_sources:
+            sql += f" AND source NOT IN ({','.join('?' * len(exclude_sources))})"
+            args.extend(exclude_sources)
         with contextlib.closing(_connect()) as conn:
             # A read migrates too: this SELECT depends on parent_id.
             _ensure_schema(conn)
@@ -394,12 +557,14 @@ def _search_sync(query_vec_bytes: bytes, model: str, k: int,
                  partitions: Optional[list[str]] = None,
                  policies: Optional[list[str]] = None,
                  include_analysis: bool = False,
-                 analysis_only: bool = False) -> list[dict]:
+                 analysis_only: bool = False,
+                 case_ids: Optional[list[str]] = None,
+                 exclude_sources: Optional[list[str]] = None) -> list[dict]:
     """Dot-product top-k over the (already normalized) corpus matrix."""
     import numpy as np
 
     matrix, rows = _load_matrix(model, sources, partitions, policies, include_analysis,
-                                analysis_only)
+                                analysis_only, case_ids, exclude_sources)
     if matrix is None or not rows:
         return []
     query_vec = np.frombuffer(query_vec_bytes, dtype=np.float32)
@@ -438,29 +603,7 @@ async def add_documents(docs: list[dict]) -> tuple[int, Optional[str]]:
     matrix, status = await embed_texts([d["text"] for d in docs])
     if matrix is None:
         return 0, status
-    now = time.time()
-    rows = []
-    for i, doc in enumerate(docs):
-        source = str(doc.get("source", ""))
-        seq = int(doc.get("seq", i))
-        text = doc["text"]
-        # A parent with no doc_key has no stable id and would collide with any other
-        # parent that is also missing one, so it is written as an ordinary chunk row instead.
-        doc_key = str(doc.get("doc_key") or "") if grouped else ""
-        is_parent = 1 if (grouped and doc.get("is_parent") and doc_key) else 0
-        if is_parent:
-            row_id, parent_id = _parent_id(source, doc_key), ""
-        else:
-            row_id = _chunk_id(source, seq, text)
-            parent_id = _parent_id(source, doc_key) if doc_key else ""
-        rows.append((
-            row_id, source, seq, text,
-            json.dumps(doc.get("meta") or {}, ensure_ascii=False),
-            config.rag.model, int(matrix.shape[1]), matrix[i].tobytes(), now,
-            parent_id, is_parent,
-            str(doc.get("partition") or "default"),
-            str(doc.get("policy") or ""),
-        ))
+    rows = _rows_for_docs(docs, matrix, time.time())
     inserted, dropped = await asyncio.to_thread(_write_rows, rows)
     if dropped:
         logger.warning("RAG corpus cap %d reached - %d chunk(s) rejected",
@@ -511,15 +654,25 @@ def _group_sync(hits: list[dict]) -> list[dict]:
 async def query(text: str, top_k: Optional[int] = None,
                 sources: Optional[list[str]] = None,
                 partitions: Optional[list[str]] = None,
-                policies: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
+                policies: Optional[list[str]] = None,
+                case_ids: Optional[list[str]] = None,
+                exclude_sources: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
     """Generic corpus retrieval. Never returns analysis rows.
 
     The analysis-visibility flags live on the private ``_query`` and are set only by
     ``query_scoped``, which validates the partition and policy first. They are not
     parameters here, so a generic caller cannot switch them on.
+
+    ``case_ids`` restricts the read to those case records. It is a grouping filter,
+    not an authorization: pass the caller's ``partitions`` alongside it, or the read
+    spans every partition that holds a record with that case id.
+
+    ``exclude_sources`` drops corpus labels from the read. A caller that must not
+    reach a source uses this rather than relying on remembering to name it.
     """
     return await _query(text, top_k=top_k, sources=sources, partitions=partitions,
-                        policies=policies, include_analysis=False, analysis_only=False)
+                        policies=policies, include_analysis=False, analysis_only=False,
+                        case_ids=case_ids, exclude_sources=exclude_sources)
 
 
 async def _query(text: str, top_k: Optional[int] = None,
@@ -527,7 +680,9 @@ async def _query(text: str, top_k: Optional[int] = None,
                  partitions: Optional[list[str]] = None,
                  policies: Optional[list[str]] = None,
                  include_analysis: bool = False,
-                 analysis_only: bool = False) -> tuple[list[dict], Optional[str]]:
+                 analysis_only: bool = False,
+                 case_ids: Optional[list[str]] = None,
+                 exclude_sources: Optional[list[str]] = None) -> tuple[list[dict], Optional[str]]:
     """Stage 1 retrieval: high-recall candidate set for the reranker.
     Returns ``(hits, status)`` sorted by descending vector score. ``status`` is
     ``None`` on success, else ``"empty"`` / ``"disabled"`` / ``"unavailable: ..."``
@@ -545,15 +700,22 @@ async def _query(text: str, top_k: Optional[int] = None,
     if matrix is None:
         return [], status
     vec = matrix[0].tobytes()
+    # Pass the case narrowing only when there is one. A query that is not case-scoped
+    # keeps the exact call it had before, so nothing downstream has to grow a parameter
+    # it will never use.
+    case_narrowing = {"case_ids": case_ids} if case_ids else {}
+    if exclude_sources:
+        case_narrowing["exclude_sources"] = exclude_sources
     hits = await asyncio.to_thread(_search_sync, vec, config.rag.model, k, sources,
-                                   partitions, policies, include_analysis, analysis_only)
+                                   partitions, policies, include_analysis, analysis_only,
+                                   **case_narrowing)
     if hits and config.rag.parent_child:
         grouped = await asyncio.to_thread(_group_sync, hits)
         ceiling = config.rag.max_candidates
         if len(grouped) < k < ceiling:
             wider = await asyncio.to_thread(
                 _search_sync, vec, config.rag.model, ceiling, sources, partitions,
-                policies, include_analysis, analysis_only)
+                policies, include_analysis, analysis_only, **case_narrowing)
             grouped = await asyncio.to_thread(_group_sync, wider)
         return (grouped, None) if grouped else ([], "no_corpus")
     return (hits, None) if hits else ([], "no_corpus")

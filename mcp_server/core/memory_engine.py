@@ -640,6 +640,32 @@ def _caller_partitions(identity) -> set[str]:
             for permission in authorized_permissions(identity)}
 
 
+# Transitional shared bucket. Rows written before the partition stamp existed, and
+# PDF ingestion today, live here. It is a legacy location, not a security boundary.
+LEGACY_SHARED_PARTITION = "default"
+
+
+def generic_partitions() -> Optional[list[str]]:
+    """Partitions a generic, non-case RAG read may use, or None when refused.
+
+    Bound to the caller's derived partition plus the legacy shared bucket, so a T2
+    deployment keeps every corpus it can read today while a second principal's
+    partition stays out of reach.
+
+    None means refuse, not "everything": a caller with no identity, no read scope, or
+    no configured data namespace gets nothing. Defaulting such a caller to the legacy
+    bucket would hand it the corpus on the strength of not having authenticated.
+    """
+    identity = memory_identity()
+    if identity is None:
+        return None
+    if "read" not in authorized_permissions(identity):
+        return None
+    if not str(getattr(config.memory, "data_namespace", "") or ""):
+        return None
+    return [caller_partition(identity, "read"), LEGACY_SHARED_PARTITION]
+
+
 def caller_partition(identity, required_permission: str) -> str:
     tenant = str(getattr(config.memory, "tenant_id", "default") or "default")
     namespace = str(getattr(config.memory, "data_namespace", "") or "")

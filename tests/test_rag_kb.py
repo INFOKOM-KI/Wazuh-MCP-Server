@@ -121,7 +121,29 @@ def test_ingest_from_false_positives_writes_chunks(tmp_path):
     assert payload["store"]["chunks_by_model"] == {"stub-model": payload["chunks_inserted"]}
 
 
-def test_ingest_from_cases_renders_case_fields(tmp_path):
+@pytest.fixture(autouse=True)
+def case_ingest_identity(monkeypatch):
+    """Generic RAG reads and case ingestion both need a caller now, so every test in
+    this file runs as the T2 deployment shape: one shared HTTP key with both scopes.
+    Authorization refusals are tested in tests/test_rag_case_scope.py."""
+    import hashlib
+    from mcp_server.core import server_auth
+    identity = server_auth.CallerIdentity(
+        principal_hash=hashlib.sha256(b"analyst-a").hexdigest(),
+        scopes=frozenset({server_auth.READ_SCOPE, server_auth.WRITE_SCOPE}),
+        authenticated=True)
+    token_caller = server_auth.set_caller(identity)
+    token_transport = server_auth.set_transport(server_auth.HTTP_TRANSPORT)
+    monkeypatch.setattr(config.memory, "data_namespace", "test-ns")
+    monkeypatch.setattr(config.memory, "tenant_id", "default")
+    try:
+        yield
+    finally:
+        server_auth.reset_transport(token_transport)
+        server_auth.reset_caller(token_caller)
+
+
+def test_ingest_from_cases_renders_case_fields(tmp_path, case_ingest_identity):
     _setup(tmp_path)
     case_store.create_case("SSH brute force on mail", ["203.0.113.9"],
                           notes="maintenance window, expected")
@@ -129,7 +151,7 @@ def test_ingest_from_cases_renders_case_fields(tmp_path):
     assert json.loads(out)["chunks_inserted"] == 1
 
 
-def test_derived_labels_rebuild_instead_of_append(tmp_path):
+def test_derived_labels_rebuild_instead_of_append(tmp_path, case_ingest_identity):
     """Chunk ids are content hashes, so an edited case would leave its old chunk
     behind forever unless the label is cleared first."""
     _setup(tmp_path)
@@ -326,7 +348,7 @@ def test_query_raises_when_embedder_is_unavailable(tmp_path, monkeypatch):
     """A vector-only query cannot answer without the embedder; an empty result set
     would read as 'no similar cases exist'."""
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=["aaa case"])))
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=["aaa case"])))
     monkeypatch.setattr(rag_store, "_ensure_loaded", lambda: False)
     rag_store._reason = "model load failed: [Errno 30] Read-only file system"
 
@@ -351,19 +373,21 @@ def test_query_source_filter(tmp_path):
     _setup(tmp_path)
     false_positive_kb.register_false_positive("8.8.8.8", source="verdict", reason="aaa noise")
     _run(_ingest(rag_kb.RagIngestInput(source="false_positives")))
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=["aaa case note"])))
+    # Not labelled "cases": that label now requires a case_id, which is a different
+    # test (tests/test_rag_case_scope.py). This one is about the source filter itself.
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="caselab", texts=["aaa case note"])))
 
     payload = json.loads(_run(_query(rag_kb.RagQueryInput(
-        query="aaa", sources=["cases"], response_format="json"))))
+        query="aaa", sources=["caselab"], response_format="json"))))
     assert payload["returned"] == 1
-    assert payload["matches"][0]["source"] == "cases"
+    assert payload["matches"][0]["source"] == "caselab"
 
 
 def test_query_blends_term_and_vector_scores(tmp_path):
     """The stub embedder has no idea what the words mean, so a lexical leg is the only
     thing that can separate a doc carrying the query terms from one that does not."""
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=[
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=[
         "bbbbbbbbbbbbbbbb",
         "aaa brute force ssh",
     ])))
@@ -381,7 +405,7 @@ def test_query_blends_term_and_vector_scores(tmp_path):
 def test_query_vector_weight_one_keeps_todays_behaviour(tmp_path):
     """The blend ships off. No term_score key means the lexical leg never ran."""
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases",
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge",
                                        texts=["aaa brute force"])))
     payload = json.loads(_run(_query(rag_kb.RagQueryInput(
         query="aaa brute force", rerank=False, response_format="json"))))
@@ -391,7 +415,7 @@ def test_query_vector_weight_one_keeps_todays_behaviour(tmp_path):
 
 def test_query_ioc_outscores_prose_at_equal_vector_weight(tmp_path):
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=[
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=[
         "routine note about patching windows and maintenance",
         "beacon to 117.247.110.24 observed",
     ])))
@@ -403,7 +427,7 @@ def test_query_ioc_outscores_prose_at_equal_vector_weight(tmp_path):
 
 def test_query_markdown_reports_the_blend(tmp_path):
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=["aaa brute"])))
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=["aaa brute"])))
     out = _run(_query(rag_kb.RagQueryInput(query="aaa brute", vector_weight=0.3,
                                            rerank=False)))
     assert "Hybrid" in out
@@ -419,7 +443,7 @@ def test_query_empty_corpus_reports_no_corpus(tmp_path):
 def test_query_markdown_marks_the_preview_cut(tmp_path):
     """A 120-char slice with no marker reads as the full chunk."""
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases",
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge",
                                        texts=["aaa " + "y" * 400])))
     out = _run(_query(rag_kb.RagQueryInput(query="aaa case")))
     assert "…" in out
@@ -439,7 +463,7 @@ def test_fp_validate_suppressed_exact_short_circuits(tmp_path):
 def test_fp_validate_attacker_registry_outranks_corpus_similarity(tmp_path):
     _setup(tmp_path)
     attacker_registry.register_attacker_ioc("103.107.116.202", source="verdict")
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=[
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=[
         "Confirmed false positive nginx scanner aaa aaa",
         "Confirmed false positive nginx scanner aaa aaa",
         "Confirmed false positive nginx scanner aaa aaa",
@@ -464,7 +488,7 @@ def test_fp_validate_conflicting_state_is_surfaced(tmp_path):
 
 def test_fp_validate_likely_false_positive_needs_min_matches(tmp_path):
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=[
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=[
         "Confirmed false positive aaa aaa", "Confirmed false positive aaa aaa",
         "Confirmed false positive aaa aaa",
     ])))
@@ -477,7 +501,7 @@ def test_fp_validate_likely_false_positive_needs_min_matches(tmp_path):
 
 def test_fp_validate_insufficient_evidence_below_min_matches(tmp_path):
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases",
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge",
                                        texts=["Confirmed false positive aaa"])))
     payload = json.loads(_run(_validate(rag_kb.RagFpValidateInput(
         srcip="198.51.100.8", description="aaa false positive",
@@ -489,7 +513,7 @@ def test_fp_validate_uncalibrated_floor_blocks_the_recommendation(tmp_path):
     """Without the reranker there is no rerank score, so a caller-supplied floor
     must fail closed rather than be treated as satisfied."""
     _setup(tmp_path)
-    _run(_ingest(rag_kb.RagIngestInput(source="text", label="cases", texts=[
+    _run(_ingest(rag_kb.RagIngestInput(source="text", label="knowledge", texts=[
         "Confirmed false positive aaa", "Confirmed false positive aaa",
         "Confirmed false positive aaa",
     ])))

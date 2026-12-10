@@ -496,7 +496,7 @@ Reading the output:
 |---|---|
 | Full langgraph workflow | `blueteam_investigation_workflow(srcip or alert_text or dependency_manifest)` |
 | Rebuild the local case corpus | `blueteam_rag_ingest(source="cases"\|"false_positives"\|"pdf"\|"text", texts, label, path)` |
-| Search prior cases / playbooks | `blueteam_rag_query(query, sources, rerank, vector_weight)` |
+| Search prior cases / playbooks | `blueteam_rag_query(query, sources, case_id, rerank, vector_weight)` |
 | Full IP profile | `blueteam_investigate_ip(srcip)` |
 | Record verdict | `blueteam_mark_investigated(...)` |
 | Case lifecycle | `blueteam_case_create`, `blueteam_case_get`, `blueteam_case_list`, `blueteam_case_add_iocs`, `blueteam_case_add_verdict` |
@@ -518,10 +518,33 @@ Any other verdict is recorded in `fp_validation` and the investigation continues
 | "Have we seen this before?" | `blueteam_rag_query(query="ssh brute force mail server")` |
 | Search only confirmed noise | `blueteam_rag_query(query=..., sources=["false_positives"])` |
 | Search only IR guidance | `blueteam_rag_query(query="ransomware containment steps", sources=["ir_playbooks"])` |
+| Recall one case's own history | `blueteam_rag_query(query="what did we conclude about the mail relay", case_id="case_9f2c1a4b7d10")` |
 | Is this alert noise? | `blueteam_rag_fp_validate(srcip="8.8.8.8", description="ssh auth failure")` |
 | Refresh the index | `blueteam_rag_ingest(source="cases")` |
 | Ingest a full advisory PDF | `blueteam_rag_ingest(source="pdf", path="/opt/advisories/cisa-aa24.pdf", label="cisa_aa24")` |
 | Indicator pasted with full-width characters | `blueteam_rag_query(query=...)` with `BLUETEAM_RAG_QUERY_NORMALIZE=true`; the response echoes `query_normalized` when it fired |
+
+`sources=["cases"]` needs `case_id`. An unscoped case search would span every case in
+the corpus, so it returns `case_scope_required` instead. The case id is a grouping key,
+not an authorization: the read is also filtered to the partition derived from your
+authenticated key, so a case id reused in another partition returns nothing. Case hits
+come back under a historical banner carrying the case's recorded `created_at` and
+`updated_at`, and saying plainly that it is stored analyst material rather than a live
+observation. The banner reports no record type and no per-note authorship, because the
+case store records neither.
+
+The markdown table shows a 120-character preview of each chunk, so pass
+`response_format="json"` whenever the case's verdict notes or timestamps have to be read
+in full. A correction can fall past the preview, and a preview is not evidence. A case
+with more than 20 verdicts keeps the most recent 20 in recorded order and says how many
+older entries it omitted.
+
+A query without `case_id` is a generic read. It is scoped to the partition derived from
+your authenticated key plus the legacy `default` bucket, and it never returns case
+records: those are reachable only by passing `case_id`. A caller with no authenticated
+identity gets `generic_scope_required` instead of a corpus-wide result. `default` holds
+pre-partition and PDF corpora, so it is a transitional location rather than a boundary,
+and this is single-team scoping, not multi-tenant isolation.
 
 Read the `verdict` before acting on it. `suppressed_exact`, `conflicting_state` and
 `likely_true_positive` are authoritative (registry lookups, no model). `likely_false_positive` is

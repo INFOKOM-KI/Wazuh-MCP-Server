@@ -400,8 +400,30 @@ def test_delete_source_leaves_other_labels_orphan_free(tmp_path):
     assert _parent_ids() == {rag_store._parent_id("playbooks", "pb-1")}
 
 
+@pytest.fixture(autouse=True)
+def case_ingest_identity(monkeypatch):
+    """Generic RAG reads and case ingestion both need a caller now, so every test in
+    this file runs as the T2 deployment shape: one shared HTTP key with both scopes.
+    Authorization refusals are tested in tests/test_rag_case_scope.py."""
+    import hashlib
+    from mcp_server.core import server_auth
+    identity = server_auth.CallerIdentity(
+        principal_hash=hashlib.sha256(b"analyst-a").hexdigest(),
+        scopes=frozenset({server_auth.READ_SCOPE, server_auth.WRITE_SCOPE}),
+        authenticated=True)
+    token_caller = server_auth.set_caller(identity)
+    token_transport = server_auth.set_transport(server_auth.HTTP_TRANSPORT)
+    monkeypatch.setattr(config.memory, "data_namespace", "test-ns")
+    monkeypatch.setattr(config.memory, "tenant_id", "default")
+    try:
+        yield
+    finally:
+        server_auth.reset_transport(token_transport)
+        server_auth.reset_caller(token_caller)
+
+
 # Ingest through the tool
-def test_tool_ingest_reports_parents_separately(tmp_path):
+def test_tool_ingest_reports_parents_separately(tmp_path, case_ingest_identity):
     from mcp_server.core import case_store
 
     _setup(tmp_path)
@@ -567,7 +589,9 @@ def test_stats_matchable_equals_total_when_the_flag_is_off(tmp_path):
 def test_markdown_corpus_line_names_matchable_and_parents(tmp_path):
     """The footer must not call a parent row a searchable chunk."""
     _setup(tmp_path)
-    docs, _ = _rows("cases", "case-a", _THREE_CHUNKS)
+    # Not the "cases" label: a generic query excludes it by design. This test is about
+    # how parent rows are counted in the corpus line.
+    docs, _ = _rows("knowledge", "doc-a", _THREE_CHUNKS)
     _ingest(docs)
     out = asyncio.run(rag_kb.blueteam_rag_query.__wrapped__(
         rag_kb.RagQueryInput(query="alpha sentence", response_format="markdown")))
@@ -576,7 +600,8 @@ def test_markdown_corpus_line_names_matchable_and_parents(tmp_path):
 
 def test_markdown_corpus_line_omits_parents_when_the_flag_is_off(tmp_path):
     _setup(tmp_path, parent_child=False)
-    docs, _ = _rows("cases", "case-a", _THREE_CHUNKS)
+    # Not the "cases" label: a generic query excludes it by design.
+    docs, _ = _rows("knowledge", "doc-a", _THREE_CHUNKS)
     _ingest(docs)
     out = asyncio.run(rag_kb.blueteam_rag_query.__wrapped__(
         rag_kb.RagQueryInput(query="alpha sentence", response_format="markdown")))

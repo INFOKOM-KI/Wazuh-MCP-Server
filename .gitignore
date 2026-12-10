@@ -196,3 +196,8 @@ capture_*.txt
 paper-out/
 orchestra-out/
 
+# C0b memory benchmark output: provider usage records and per-run summaries.
+# Synthetic fixtures only, but a usage record still names the client session it came
+# from, so it stays out of the repository unless a run is explicitly published.
+/eval-out/
+

@@ -28,6 +28,28 @@ class _StubEmbedder:
                    float(len(text) % 5) + 1.0, 1.0]
 
 
+@pytest.fixture(autouse=True)
+def _corpus_identity(monkeypatch):
+    """The validator's corpus read is scoped to the caller's partition, so these tests
+    need a caller the same way the tool does."""
+    import hashlib
+    from mcp_server.core import server_auth
+
+    identity = server_auth.CallerIdentity(
+        principal_hash=hashlib.sha256(b"analyst-a").hexdigest(),
+        scopes=frozenset({server_auth.READ_SCOPE, server_auth.WRITE_SCOPE}),
+        authenticated=True)
+    token_caller = server_auth.set_caller(identity)
+    token_transport = server_auth.set_transport(server_auth.HTTP_TRANSPORT)
+    monkeypatch.setattr(config.memory, "data_namespace", "test-ns")
+    monkeypatch.setattr(config.memory, "tenant_id", "default")
+    try:
+        yield
+    finally:
+        server_auth.reset_transport(token_transport)
+        server_auth.reset_caller(token_caller)
+
+
 def _setup_store(tmp_path):
     config.rag.enabled = True
     config.rag.db_path = str(tmp_path / "rag.db")
@@ -114,7 +136,7 @@ def test_exact_suppression_short_circuits_without_a_store():
 def test_attacker_registry_outranks_corpus(tmp_path):
     _setup_store(tmp_path)
     attacker_registry.register_attacker_ioc("103.107.116.202", source="verdict")
-    _ingest("cases", ["Confirmed false positive aaa aaa"] * 3)
+    _ingest("false_positives", ["Confirmed false positive aaa aaa"] * 3)
     result = asyncio.run(fpv.run_fp_validation(
         "103.107.116.202", "aaa", min_matches=1))
     assert result["verdict"] == "likely_true_positive"
@@ -124,7 +146,7 @@ def test_conflicting_signals_are_not_resolved_by_similarity(tmp_path):
     _setup_store(tmp_path)
     false_positive_kb.register_false_positive("203.0.113.50", source="verdict", reason="noise")
     attacker_registry.register_attacker_ioc("203.0.113.50", source="verdict")
-    _ingest("cases", ["Confirmed false positive aaa aaa"] * 3)
+    _ingest("false_positives", ["Confirmed false positive aaa aaa"] * 3)
     result = asyncio.run(fpv.run_fp_validation(
         "203.0.113.50", "aaa", min_matches=1))
     assert result["verdict"] == "conflicting_state"
@@ -134,7 +156,7 @@ def test_conflicting_signals_are_not_resolved_by_similarity(tmp_path):
 # Routing: the corpus path
 def test_corpus_hits_produce_a_likely_false_positive(tmp_path):
     _setup_store(tmp_path)
-    _ingest("cases", ["Confirmed false positive aaa aaa"] * 3)
+    _ingest("false_positives", ["Confirmed false positive aaa aaa"] * 3)
     result = asyncio.run(fpv.run_fp_validation(
         "198.51.100.3", "aaa false positive", min_matches=3))
     assert result["verdict"] == "likely_false_positive"
@@ -155,7 +177,7 @@ def test_uncalibrated_floor_blocks_the_recommendation(tmp_path):
     """Rerank off means there is no rerank score, so a caller supplied floor must
     fail closed instead of being treated as satisfied."""
     _setup_store(tmp_path)
-    _ingest("cases", ["Confirmed false positive aaa aaa"] * 3)
+    _ingest("false_positives", ["Confirmed false positive aaa aaa"] * 3)
     result = asyncio.run(fpv.run_fp_validation(
         "198.51.100.5", "aaa false positive", min_matches=1, min_rerank_score=1.5))
     assert result["evidence"]["score_floor_met"] is False
@@ -223,7 +245,7 @@ def test_normalize_flag_does_not_move_the_floor_or_the_verdict(tmp_path):
     would make the floor unreachable and drop the verdict to insufficient_evidence."""
     from mcp_server.core import rerank as rerank_mod
     _setup_store(tmp_path)
-    _ingest("cases", ["Confirmed false positive aaa aaa"] * 3)
+    _ingest("false_positives", ["Confirmed false positive aaa aaa"] * 3)
     config.rerank.enabled = True
     rerank_mod._encoder = _StubReranker()
     try:
