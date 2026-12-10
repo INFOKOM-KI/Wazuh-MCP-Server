@@ -154,10 +154,8 @@ async def assemble_evidence(state: FPValidatorState) -> dict:
                 "errors": ["evidence: RAG store not configured"],
                 "steps": ["evidence: corpus skipped, store disabled"]}
 
-    # The false-positive knowledge base is a generic corpus, so it is read the same way
-    # a generic query reads one: the caller's derived partition plus the legacy bucket.
-    # Case records are excluded because they need their own scope, and this validator
-    # has no case id to supply.
+    # A generic read: caller partition plus the legacy bucket, with case records left
+    # out because this validator has no case id to scope them with.
     partitions = generic_partitions()
     if partitions is None:
         evidence["corpus_status"] = "scope_required"

@@ -17,7 +17,9 @@ This guide explains how to install **INFOKOM-KI Wazuh MCP Server** on Ubuntu/Deb
 | `stdio` | The MCP client runs locally or connects to the server over SSH and uses stdin/stdout | Simplest option; no need to expose an MCP HTTP port. Suitable for Claude Desktop over SSH. |
 | `streamable_http` | The server runs as a persistent service and clients connect through an HTTP endpoint | Use `systemd`, an API key, a restricted firewall, and TLS through a reverse proxy/VPN for network access. |
 
-The examples below use **Streamable HTTP bound only to `127.0.0.1:8000`**, with the service running as a non-root system user. A reverse proxy or VPN can be used when the client runs on another machine. If you only need SSH/stdio, see Section 12.
+The repository default is `stdio` (`MCP_TRANSPORT`); a production deployment runs `streamable_http` behind `systemd`, bound to loopback. The examples below use **Streamable HTTP bound only to `127.0.0.1:8000`**, with the service running as a non-root system user. A reverse proxy or VPN can be used when the client runs on another machine. If you only need SSH/stdio, see Section 12.
+
+Two operations need HTTP whatever else a stdio deployment can do: rebuilding the case index (`blueteam_rag_ingest(source="cases")`) and recording an investigation verdict. Both need an authenticated caller holding `wazuh:write`, and a stdio identity is read-only no matter how `BLUETEAM_STDIO_PRINCIPAL` is set. Retrieval, reporting and the other ingest sources work in either mode.
 
 ### 1.1 MCP protocol and VirusTotal sharing
 
@@ -553,6 +555,8 @@ If the client must launch the server over SSH, the server must run in `stdio` mo
   }
 }
 ```
+
+The stdio identity is read-only. Retrieval and reporting work; rebuilding the case index and recording verdicts do not, because both require an authenticated HTTP caller holding `wazuh:write`. When an analyst needs those, run them against the `streamable_http` service instead of the SSH-launched one.
 
 Replace the key path, username, and hostname. Install the workstation's public key for the remote account. The SSH account must be able to run `/usr/local/bin/mcp-server-blueteam` and read `/opt/blue-team-mcp/config.env`; because this file contains secrets, do not grant access to an overly broad group. Use a dedicated account and restrict interactive/login access according to server policy. Do not log in as root.
 

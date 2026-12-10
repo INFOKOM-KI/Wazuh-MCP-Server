@@ -57,7 +57,10 @@ from mcp_server.tools.pdf_extract import (
 _NOT_CONFIGURED = (
     "RAG store is not configured. Set BLUETEAM_RAG_ENABLED=true and "
     "BLUETEAM_RAG_DB=/abs/path/rag.db, then restart the server. Run "
-    "blueteam_rag_ingest afterwards to populate the corpus."
+    "blueteam_rag_ingest afterwards to populate the corpus. "
+    "blueteam_rag_ingest(source='cases') is the exception: it needs an "
+    "authenticated HTTP caller holding wazuh:write, and a stdio transport cannot "
+    "provide one."
 )
 
 
@@ -74,7 +77,9 @@ _CASE_SCOPE_REASONS = {
     "case_scope_required": "`sources=['cases']` needs `case_id`. Case records are never "
                            "searched across every case; re-ingest with "
                            "`blueteam_rag_ingest(source='cases')` and pass the case id "
-                           "you are investigating.",
+                           "you are investigating. Rebuilding the case index needs an "
+                           "authenticated HTTP caller holding `wazuh:write`; a stdio "
+                           "identity is read-only and is refused.",
     "unauthenticated": "Case retrieval needs an authenticated identity, because the read "
                        "partition is derived from it. Case identity alone authorizes "
                        "nothing.",
@@ -491,10 +496,8 @@ async def blueteam_rag_ingest(params: RagIngestInput) -> str:
             # document builder can neither preserve nor inject a different one.
             doc["partition"] = partition
 
-    # Derived labels rebuild; a content-hash index cannot notice edits on its own.
-    # source="text" is NOT derived, the DB holds the only copy, so it upserts and
-    # a rewritten label is cleared deliberately by the operator rather than by a
-    # flag that would delete before the embedder has proven it can write.
+    # Derived labels are replaced in one transaction. source="text" is not derived:
+    # the DB holds the only copy, so it upserts and a rewrite is cleared deliberately.
     if pdf_result is not None:
         pdf_info = pdf_result["pdf"]
         deleted = pdf_result["deleted"]
@@ -506,10 +509,8 @@ async def blueteam_rag_ingest(params: RagIngestInput) -> str:
         pdf_info = None
         deleted = 0
         if params.source in ("cases", "false_positives"):
-            # Derived corpora are replaced wholesale inside one transaction, so an
-            # embed or insert failure leaves the previous rows rather than a hole. The
-            # guard compares what is actually stored with what this caller is scoped
-            # for, because the delete spans every partition of the source.
+            # Replaced wholesale in one transaction, and the guard compares stored
+            # partitions with this caller's scope because the delete spans them all.
             allowed = {LEGACY_SHARED_PARTITION}
             if partition:
                 allowed.add(partition)
