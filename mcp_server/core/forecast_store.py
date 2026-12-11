@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 from mcp_server.core.config import config
 from mcp_server.core.exceptions import BlueTeamMCPError
+from mcp_server.core.sqlite_util import enable_wal
 from mcp_server.correlation.forecast_core import (
     TAXONOMY_VERSION,
     TACTIC_ORDER,
@@ -62,7 +63,7 @@ def _connect() -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fresh = not os.path.exists(path)
     conn = sqlite3.connect(path, timeout=5.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    enable_wal(conn)
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(
         """
