@@ -7,6 +7,7 @@ following the REF repository's conftest.py pattern.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import socket
 import tempfile
@@ -85,6 +86,30 @@ def _offline_wazuh_indexer(monkeypatch):
         raise httpx.ConnectError("indexer disabled in unit tests")
 
     monkeypatch.setattr(indexer, "_api_call", offline)
+
+
+# The loader fetches from GitHub whenever its path is an http URL, and the investigation
+# and correlation nodes load it on every run. Pin it to a local bundle: CI has no disk cache.
+_STIX_TEST_BUNDLE_DIR = tempfile.mkdtemp(prefix="mitre-stix-test-")
+with open(os.path.join(_STIX_TEST_BUNDLE_DIR, "enterprise-attack.json"), "w") as _f:
+    json.dump({"objects": []}, _f)
+
+
+@pytest.fixture(autouse=True)
+def _offline_stix_bundle(monkeypatch):
+    """Pin the ATT&CK loader to an empty local bundle and reset its module state.
+
+    Empty on purpose: a test needing real content injects ``_stix_data`` itself.
+    """
+    from mcp_server.tools import stix_correlation as stix
+
+    monkeypatch.setattr(stix, "_STIX_PATH",
+                        os.path.join(_STIX_TEST_BUNDLE_DIR, "enterprise-attack.json"))
+    monkeypatch.setattr(stix, "_STIX_CACHE",
+                        os.path.join(_STIX_TEST_BUNDLE_DIR, "cache", "bundle.json"))
+    monkeypatch.setattr(stix, "_stix_data", None)
+    monkeypatch.setattr(stix, "_stix_error", None)
+    monkeypatch.setattr(stix, "_stix_retry_at", 0.0)
 
 
 @pytest.fixture(autouse=True)
