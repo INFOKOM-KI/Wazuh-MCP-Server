@@ -13,6 +13,8 @@ Provider coverage:
 - GreyNoise           (IP only)            - scanner vs business service
 - AbuseIPDB           (IP only)            - abuse confidence score
 - VirusTotal          (hash/domain/IP)     - detection ratio
+- NetAPI              (IPv4/domain)        - honeypot attacker IPs, malware and
+                                             phishing domains; no key (CC BY 4.0)
 
 Normalizes each into TIProviderResult, then aggregates into TIQueryOutput.
 """
@@ -368,6 +370,67 @@ async def _abuseipdb_provider(indicator: str, ind_type: str) -> TIProviderResult
                                 error_kind=_classify_api_error(e))
 
 
+# NetAPI domain list entries by threat type. A sinkholed malware domain and a
+# CERT Polska phishing domain are direct listings; a related-phishing domain is
+# inferred from shared infrastructure with confirmed phishing, so it ranks lower.
+_NETAPI_DOMAIN_RISK = {"sinkhole-ns": "high", "cert-polska": "high",
+                       "related-phishing": "medium"}
+_NETAPI_DETAIL_KEYS = ("listed_now", "listed_ever", "matched_value", "threat_type",
+                       "block_reason", "evidence", "first_seen", "last_seen", "note")
+
+
+async def _netapi_provider(indicator: str, ind_type: str) -> TIProviderResult:
+    """Map one NetAPI compromised-check answer onto a provider result.
+
+    ``listed_now`` is a current listing and the only malicious vote. A
+    ``listed_ever`` match without a current one is history: tagged
+    ``listed_in_past``, no risk, no vote. No match is ``no_match``: an absence
+    from one feed, never a clean verdict. For an IPv4 address a listing is
+    observed attack traffic against NetAPI's honeypot sensors, not attribution.
+    """
+    blocked = _enrichment_disabled("netapi", indicator, ind_type)
+    if blocked:
+        return blocked
+    from mcp_server.threat_intel.netapi import (ATTRIBUTION, SOURCE_PAGES,
+                                                NetapiLimitError, _netapi_lookup,
+                                                netapi_indicator)
+    value = netapi_indicator(indicator, ind_type)
+    if value is None:
+        return TIProviderResult(provider="netapi", indicator=indicator,
+                                indicator_type=ind_type, error="unsupported type",
+                                error_kind="unsupported_type")
+    try:
+        r = await _netapi_lookup(value)
+    except NetapiLimitError as e:
+        return TIProviderResult(provider="netapi", indicator=indicator,
+                                indicator_type=ind_type, error=e.message,
+                                error_kind=e.kind)
+    except Exception as e:
+        return TIProviderResult(provider="netapi", indicator=indicator,
+                                indicator_type=ind_type, error=str(e),
+                                error_kind=_classify_api_error(e))
+    is_ip = ind_type == "IPv4"
+    detail = {k: r[k] for k in _NETAPI_DETAIL_KEYS
+              if k in r and r[k] is not None and r[k] != ""}
+    detail["source"] = SOURCE_PAGES["ip" if is_ip else "domain"]
+    detail["attribution"] = ATTRIBUTION
+    if is_ip:
+        detail["observation"] = ("attack traffic from this address seen by NetAPI "
+                                 "honeypot sensors; not attribution of an actor")
+    common = dict(provider="netapi", indicator=indicator, indicator_type=ind_type,
+                  detail=detail)
+    if r["listed_now"]:
+        threat_type = r.get("threat_type") if isinstance(r.get("threat_type"), str) else None
+        risk = "medium" if is_ip else _NETAPI_DOMAIN_RISK.get(threat_type or "", "high")
+        tags = ["listed_now", "honeypot_observation" if is_ip else (threat_type or "listed")]
+        return TIProviderResult(**common, risk_level=risk,
+                                reputation_score=100 if risk == "high" else 60,
+                                is_malicious=True, tags=tags)
+    if r["listed_ever"]:
+        return TIProviderResult(**common, tags=["listed_in_past"])
+    return TIProviderResult(**common, tags=["no_match"])
+
+
 async def _virustotal_provider(indicator: str, ind_type: str,
                                denied_reason: str | None = None,
                                denial_kind: str | None = None) -> TIProviderResult:
@@ -560,11 +623,12 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
                                            ctx: Context | None = None) -> str:
     """Aggregate threat intelligence from all available providers for one IOC.
 
-    Queries CrowdSec, ThreatFox, AlienVault OTX, GreyNoise, AbuseIPDB, and
-    VirusTotal **concurrently** for a single indicator (IP / domain / hash),
-    normalizes each into a unified result, and returns an aggregated verdict.
+    Queries CrowdSec, ThreatFox, AlienVault OTX, GreyNoise, AbuseIPDB,
+    VirusTotal, and NetAPI **concurrently** for a single indicator (IP / domain /
+    hash), normalizes each into a unified result, and returns an aggregated
+    verdict.
 
-    One call replaces six sequential tool calls and gives a consensus view
+    One call replaces seven sequential tool calls and gives a consensus view
     across independent sources.
 
     **Worked Examples**
@@ -658,6 +722,7 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
         _abuseipdb_provider(params.indicator, ind_type),
         _virustotal_provider(params.indicator, ind_type, vt_denial,
                              vt_denial_kind),
+        _netapi_provider(params.indicator, ind_type),
     ]
     results: list[TIProviderResult] = await asyncio.gather(*tasks)
     output = _aggregate(results)
@@ -750,6 +815,25 @@ async def blueteam_threat_intel_aggregate(params: ThreatIntelAggregateInput,
                 f"| {_clip(detail.get('as_owner'), 40)} "
                 f"| {_clip(detail.get('country'), 20)} "
                 f"| {_clip(detail.get('network'), 40)} |")
+
+    netapi_rows = [r for r in results if r.provider == "netapi" and r.error is None]
+    if netapi_rows:
+        lines.append("")
+        lines.append("### NetAPI")
+        for row in netapi_rows:
+            d = row.detail or {}
+            state = ("listed now" if d.get("listed_now") else
+                     "listed in the past, not now" if d.get("listed_ever") else
+                     "no match (not a clean verdict)")
+            parts = [state]
+            for key in ("threat_type", "block_reason", "matched_value",
+                        "first_seen", "last_seen"):
+                if d.get(key):
+                    parts.append(f"{key} {_clip(d[key], 60)}")
+            lines.append(f"- `{_clip(row.indicator, 60)}`: " + ", ".join(parts))
+            if d.get("observation"):
+                lines.append(f"- {d['observation']}")
+            lines.append(f"- Source: {d.get('source', '-')}, data by {d.get('attribution', '-')}")
 
     if output.errors:
         lines.append("")

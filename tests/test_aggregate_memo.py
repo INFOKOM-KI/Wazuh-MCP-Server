@@ -27,7 +27,8 @@ from mcp_server.tools import threat_intel_aggregate as agg
 
 TOOL = "blueteam_threat_intel_aggregate"
 PROVIDER_FUNCS = ("_crowdsec_provider", "_threatfox_provider", "_otx_provider",
-                  "_greynoise_provider", "_abuseipdb_provider", "_virustotal_provider")
+                  "_greynoise_provider", "_abuseipdb_provider", "_virustotal_provider",
+                  "_netapi_provider")
 
 
 @pytest.fixture
@@ -121,11 +122,11 @@ def test_a_complete_result_is_captured_and_replayed(memo_db, as_caller, provider
     calls = providers()
 
     first = _call()
-    assert len(calls) == 6, "fixture: every provider should have been queried"
+    assert len(calls) == len(PROVIDER_FUNCS), "fixture: every provider should have been queried"
 
     second = _call()
 
-    assert len(calls) == 6, "the replay still queried the providers"
+    assert len(calls) == len(PROVIDER_FUNCS), "the replay still queried the providers"
     meta = _meta(second)
     assert meta["replay"] is True
     assert meta["age_seconds"] >= 0
@@ -158,11 +159,11 @@ def test_a_json_result_replays_with_the_marker_merged(memo_db, as_caller, provid
 def test_refresh_bypasses_the_replay_and_re_queries(memo_db, as_caller, providers):
     calls = providers()
     _call()
-    assert len(calls) == 6
+    assert len(calls) == len(PROVIDER_FUNCS)
 
     refreshed = _call(refresh=True)
 
-    assert len(calls) == 12, "refresh=true was served from the snapshot"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "refresh=true was served from the snapshot"
     assert not refreshed.lstrip().startswith("{"), "refresh returned a replay block"
 
 
@@ -174,18 +175,18 @@ def test_a_result_with_a_failed_provider_is_not_captured(memo_db, as_caller, pro
     _call()
     _call()
 
-    assert len(calls) == 12, "a partial answer was stored and replayed as complete"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "a partial answer was stored and replayed as complete"
     assert memory_store.result_memory_stats()["snapshots"] == 0
 
 
 def test_a_result_with_no_answered_provider_is_not_captured(memo_db, as_caller, providers):
     calls = providers(skip={"crowdsec", "threatfox", "otx", "greynoise", "abuseipdb",
-                             "virustotal"})
+                             "virustotal", "netapi"})
 
     _call()
     _call()
 
-    assert len(calls) == 12, "an answer with no provider response was captured"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "an answer with no provider response was captured"
     assert memory_store.result_memory_stats()["snapshots"] == 0
 
 
@@ -196,7 +197,7 @@ def test_the_capture_is_bound_to_the_calling_principal(memo_db, as_caller, provi
 
     _call()
 
-    assert len(calls) == 12, "one principal's snapshot was served to another"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "one principal's snapshot was served to another"
 
 
 # Aging and capacity
@@ -213,7 +214,7 @@ def test_an_expired_snapshot_is_not_replayed(memo_db, as_caller, providers):
 
     _call()
 
-    assert len(calls) == 12, "an expired snapshot was served"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "an expired snapshot was served"
 
 
 def test_a_capacity_refusal_leaves_the_response_unchanged(memo_db, as_caller, providers):
@@ -225,7 +226,7 @@ def test_a_capacity_refusal_leaves_the_response_unchanged(memo_db, as_caller, pr
         agg.blueteam_threat_intel_aggregate(
             agg.ThreatIntelAggregateInput(indicator="1.1.1.1")))
 
-    assert len(calls) == 12, "fixture: the second indicator should have run live"
+    assert len(calls) == 2 * len(PROVIDER_FUNCS), "fixture: the second indicator should have run live"
     assert second.lstrip().startswith("# Threat Intel Aggregate"), (
         "a capacity refusal replaced the tool result with a cache status")
     assert "_replay" not in second

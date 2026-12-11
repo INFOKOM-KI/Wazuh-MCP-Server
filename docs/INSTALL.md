@@ -38,7 +38,7 @@ client's approval-dialog support therefore does not change tool behavior.
   reserved, and unspecified addresses return `bad_request` before cache and quota.
 - `BLUETEAM_EXTERNAL_ENRICHMENT=false` (default) stops every provider client before
   a DNS lookup: standalone tools, aggregate, curated report, and the provider
-  helpers, including GreyNoise Community, which needs no key. An API key alone
+  helpers, including GreyNoise Community and NetAPI, which need no key. An API key alone
   never authorizes transmission.
 - Only indicators with Wazuh provenance are sent: `engine_a`, `verdict`,
   `webshell_check`, or `wazuh_alerts`, together with the evidence keys those
@@ -616,6 +616,11 @@ export GITHUB_TOKEN="<token>"
 ```
 
 - GreyNoise Community can be used without an API key for supported community tools.
+- NetAPI needs no API key. The aggregate checks public IPv4 addresses and domains against its
+  honeypot attacker list and malware / phishing domain list (`NETAPI_BASE_URL`, default
+  `https://netapi.com/api-json/`; `NETAPI_CACHE_TTL`, default 900s). Published limits are
+  30 requests per minute and 1,000 per day per client IP; the client keeps under both. Data
+  by NetAPI (https://netapi.com/), licensed CC BY 4.0.
 - `NVD_API_KEY` helps increase the NVD CVE-enrichment quota.
 - `GITHUB_TOKEN` is optional; it can increase GitHub rate limits and enable search functions that require a token.
 - Set `NETRA_API_KEY` and `ARGUS_API_KEY` only if you have authorized access. `ARGUS_BASE_URL` must point to your legitimate service endpoint.

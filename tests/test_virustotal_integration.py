@@ -823,6 +823,7 @@ def test_aggregate_tool_returns_structured_result_on_default_budget(monkeypatch)
         ("_otx_provider", "otx"),
         ("_greynoise_provider", "greynoise"),
         ("_abuseipdb_provider", "abuseipdb"),
+        ("_netapi_provider", "netapi"),
     ):
         monkeypatch.setattr(agg, name, _not_configured(provider))
     monkeypatch.setattr(vt, "VIRUSTOTAL_BUDGET", 0)
@@ -1014,6 +1015,7 @@ def test_aggregate_markdown_includes_vt_retrieval(monkeypatch):
         ("_otx_provider", "otx"),
         ("_greynoise_provider", "greynoise"),
         ("_abuseipdb_provider", "abuseipdb"),
+        ("_netapi_provider", "netapi"),
     ):
         monkeypatch.setattr(agg, name, _not_configured(provider))
     monkeypatch.setattr(agg, "_virustotal_provider", vt_provider)

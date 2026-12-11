@@ -23,7 +23,7 @@ main.py -> mcp_server/  (package)
                  ├─ core/          HTTP client, redaction, audit, config, attack graph, IOC store
                  ├─ wazuh/         Indexer (OpenSearch) + Manager API (JWT auth)
                  ├─ correlation/   3-Sum engine (pure computation, MITRE-driven)
-                 ├─ threat_intel/  CrowdSec, ThreatFox, OTX, URLhaus, GreyNoise, cve.now + shared cache
+                 ├─ threat_intel/  CrowdSec, ThreatFox, OTX, URLhaus, GreyNoise, NetAPI, cve.now + shared cache
                  ├─ agents/        LangGraph investigation + playbook workflows
                  └─ tools/         73 tool modules
 ```
@@ -129,6 +129,7 @@ optional; tools degrade gracefully without them.
 | RapidAPI budget | `BLUETEAM_RAPIDAPI_MONTHLY_CAP`, `BLUETEAM_RAPIDAPI_BUDGET`, `BLUETEAM_RAPIDAPI_BUDGET_HOURS`, `BLUETEAM_RAPIDAPI_CACHE`, `BLUETEAM_RAPIDAPI_RAW_WHOIS`, `BLUETEAM_RAPIDAPI_MIN_INTERVAL`, `RAPIDAPI_CACHE_TTL` | one account-wide pool (default 100/month) shared by every RapidAPI product. Budget defaults to 0, so every RapidAPI call is refused until an operator arms a window. `MIN_INTERVAL` paces requests across all of them (default 0.25s; set 7.0 where the plan requires one lookup per 7s) |
 | MISP | `MISP_URL`, `MISP_API_KEY`, `MISP_VERIFYCERT`, `MISP_CACHE_TTL`, `MISP_MIN_INTERVAL`, `MISP_MAX_CONCURRENT`, `MISP_TIMEOUT` | internal sharing instance; read-only key. `MISP_URL` without `MISP_API_KEY` fails startup. `VERIFYCERT` defaults `true` and is scoped to the MISP pool only |
 | offensive.agency | `OFFENSIVE_AGENCY_BASE_URL`, `OFFENSIVE_AGENCY_CACHE_TTL`, `OFFENSIVE_AGENCY_MAX_RESPONSE_BYTES` | no key. Fixed HTTPS host; the URL must end at `/api/v1`. Cache default `21600`s; response cap `2000000` bytes. Only attacker-related IPs, CIDRs, and domains are sent |
+| NetAPI | `NETAPI_BASE_URL`, `NETAPI_CACHE_TTL` | no key. Default `https://netapi.com/api-json/`, cache `900`s. Fixed spacing of 2s and a 1,000/day per-process counter follow the published limits (30/min, 1,000/day per client IP). Data CC BY 4.0, attribution "NetAPI (https://netapi.com/)" |
 | Outbound lookup spacing | `NETRA_MIN_INTERVAL`, `ARGUS_MIN_INTERVAL`, `SANGFOR_MIN_INTERVAL` | seconds between upstream lookups, default `30`/`30`/`5` |
 | Outbound HTTP timeout | `HTTP_TIMEOUT` | seconds per upstream request, default `30`. Netra overrides it per request at 90s because its fan-out measured ~34s. A timeout counts as a breaker failure, so a budget below real latency trips the breaker for that upstream |
 | ATT&CK STIX bundle | `MITRE_ATTACK_STIX`, `BLUETEAM_STIX_CACHE`, `BLUETEAM_STIX_MAX_AGE_DAYS`, `BLUETEAM_STIX_MAX_MB`, `BLUETEAM_STIX_RETRY_S` | `https://` URL or a local path (no `file://`/`ftp://`), cache path (default `/var/log/blue-team-mcp/mitre_enterprise_attack.json`), refresh TTL (7 days), fetch cap (100 MB; the corpus is 40 MB), retry after a failed first load (60s). A failed refresh keeps the last good bundle |
@@ -256,7 +257,7 @@ index.
 - Plus multi-resolution (1h/24h/7d), unified severity scoring, and Indexer degradation detection.
 
 ### Threat Intelligence
-9 providers: CrowdSec, ThreatFox, OTX, URLhaus, GreyNoise, AbuseIPDB, VirusTotal, Netra, Argus,
+10 providers: CrowdSec, ThreatFox, OTX, URLhaus, GreyNoise, AbuseIPDB, VirusTotal, NetAPI, Netra, Argus,
 with a unified `blueteam_threat_intel_aggregate` (concurrent fan-out) and a weighted
 `blueteam_unified_threat_score`. Plus `stealer_log_check` (HudsonRock) and `jarm_fingerprint`
 (TLS fingerprint for C2/malware attribution, no API key), and 4 RapidAPI tools
@@ -633,7 +634,7 @@ Choose the tool by what the analyst wants. Never invent tools.
 ### Threat intel (enrichment)
 | Want | Tool |
 |---|---|
-| 6 providers concurrently | `blueteam_threat_intel_aggregate(indicator)`. `aggregated_risk_level` is the **highest** risk any single provider reported, not a vote; read `verdicts_malicious` / `verdicts_clean` / `verdicts_inconclusive` and `providers_configured` / `providers_queried` / `providers_failed` / `providers_skipped` beside it. `verdict_basis` names the reason (`provider_detection`, `all_clean`, `inconclusive`, `mixed_clean_and_inconclusive`, `no_provider_answered`). A failed, skipped, or inconclusive provider is never counted clean. VirusTotal network attributes (`asn`, `as_owner`, `country`, `network`) render in their own table; an absent field prints `-` |
+| 7 providers concurrently | `blueteam_threat_intel_aggregate(indicator)`. `aggregated_risk_level` is the **highest** risk any single provider reported, not a vote; read `verdicts_malicious` / `verdicts_clean` / `verdicts_inconclusive` and `providers_configured` / `providers_queried` / `providers_failed` / `providers_skipped` beside it. `verdict_basis` names the reason (`provider_detection`, `all_clean`, `inconclusive`, `mixed_clean_and_inconclusive`, `no_provider_answered`). A failed, skipped, or inconclusive provider is never counted clean. VirusTotal network attributes (`asn`, `as_owner`, `country`, `network`) render in their own table; an absent field prints `-` |
 | CrowdSec reputation | `crowdsec_ip_reputation(ip)` |
 | Argus (aggregated sources) | `argus_ip_lookup(ip)`: renders **every** provider in the response with no hardcoded provider or field names, so a changed response shape still renders. Report comments are counted (`N text value(s), not expanded`), never printed; `response_format="json"` returns the verbatim payload when you need the comment text |
 | GreyNoise scanner check | `greynoise_ip_context(ip)` |
@@ -682,7 +683,7 @@ The tool harvests only public `srcip` evidence with `min_alerts` alerts at or ab
 
 **WHOIS differs between the two IP tools, deliberately.** `blueteam_ioc_search` allowlists the technical registry fields (no `person`/`address`/`phone`/`fax-no`). `blueteam_ip_intel_bulk` returns the provider's WHOIS **verbatim** and marks the block in its output, because abuse-desk and registrant context is what escalation needs. Treat the WHOIS block from that tool as third-party data: keep it in the incident record, do not republish it, and do not carry it into a shared report. An operator can close the gap with `BLUETEAM_RAPIDAPI_RAW_WHOIS=false`, which applies the same allowlist to the bulk body.
 
-It is unrelated to `threatfox_ioc_search` (different API, no shared budget). The `blueteam_threat_intel_aggregate` covers six providers, does **not** include RapidAPI, and costs no quota at all, which is why it is what a scheduled report uses.
+It is unrelated to `threatfox_ioc_search` (different API, no shared budget). The `blueteam_threat_intel_aggregate` covers seven providers, does **not** include RapidAPI, and costs no quota at all, which is why it is what a scheduled report uses.
 
 Each provider result carries `error_kind` next to `error` (JSON output; `error` stays the
 human-readable text): `rate_limited`, `auth_error`, `not_found`, `bad_request`,
@@ -704,6 +705,26 @@ served from the cache, not the provider. A 404 is GreyNoise having no community 
 the aggregate it arrives as `tags: ["no_data"]`, no `risk_level` and no vote, an absence of
 signal, never a clean verdict. A 429 stays `error_kind: "rate_limited"` and is neither
 cached nor retried without a `Retry-After`.
+
+**NetAPI needs no key and answers for IPv4 and domains.** The aggregate sends one
+`compromised-check` GET per public IPv4 address, domain, or hostname to
+`NETAPI_BASE_URL` (default `https://netapi.com/api-json/`); IPv6, URLs, hashes, and
+non-public addresses return `unsupported_type` and are never sent. `listed_now` is the only
+malicious vote. A `listed_ever` match without a current one is tagged `listed_in_past` with
+no risk and no vote, and no match is tagged `no_match`: an absence from one feed, never a
+clean verdict. For an IP, a listing is attack traffic against NetAPI's honeypot sensors in
+the last 48 hours (`listed_ever`: the last 30 days), evidence of observed activity, not
+attribution of an actor; risk is `medium`. For a domain, `detail.threat_type` keeps the
+entries apart: `sinkhole-ns` (malware domain held by a sinkhole name server, `high`),
+`cert-polska` (CERT Polska phishing list, `high`), `related-phishing` (shares name servers,
+addresses, or redirects with confirmed phishing, `medium`). A hostname also matches a listed
+parent domain, named in `detail.matched_value`. `detail` keeps `block_reason`,
+`first_seen`, `last_seen`, and `evidence` when present, plus the source page and the
+attribution "NetAPI (https://netapi.com/), CC BY 4.0", which the Markdown output repeats.
+The published limits are 30 requests per minute and 1,000 per day per client IP: lookups
+are spaced 2s apart, answers are cached for `NETAPI_CACHE_TTL` (900s), a per-process UTC-day
+counter refuses with `daily_exhausted` at 1,000, and a 429 is not retried but sets a local
+`cooldown` from its `Retry-After` (60s when absent). Errors are never cached.
 
 Netra and Argus lookups are spaced 30s apart, Sangfor 5s (`NETRA_MIN_INTERVAL` /
 `ARGUS_MIN_INTERVAL` / `SANGFOR_MIN_INTERVAL`); the RapidAPI tools are spaced by
