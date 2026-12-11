@@ -531,21 +531,35 @@ def test_stale_pending_is_committed_before_retention(tmp_path):
 def test_prune_and_reservations_are_transactional(tmp_path):
     path = tmp_path / "vt.db"
     quota = _init(path, budget=20, rate=100, daily=100)
+    failures: list[str] = []
 
-    def reserve(_):
+    def reserve(index):
+        operation = "reserve"
         try:
             result = quota.reserve(1000.0)
             if result.reservation_id is not None:
+                operation = "finalize"
                 quota.finalize(result.reservation_id, consumed=True)
             return True
-        except VirusTotalQuotaError:
+        except VirusTotalQuotaError as exc:
+            # storage_unavailable comes from the connection layer, anything else from
+            # the transaction. The sqlite code says which lock, not which statement.
+            cause = exc.__cause__
+            sqlite_name = getattr(cause, "sqlite_errorname", None)
+            sqlite_code = getattr(cause, "sqlite_errorcode", None)
+            failures.append(
+                f"thread {index} {operation}: {type(exc).__name__}(kind={getattr(exc, 'kind', '?')})"
+                f" {exc}"
+                f" | cause={type(cause).__name__ if cause else None}: {cause}"
+                + (f" | sqlite={sqlite_name}({sqlite_code})" if sqlite_name else ""))
             return False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         reservations = list(pool.map(reserve, range(8)))
     quota.prune(1000.0)
-    assert all(reservations)
-    assert quota.state(1000.0)["committed"] == 8
+    assert all(reservations), "reservations failed:\n" + "\n".join(failures)
+    committed = quota.state(1000.0)["committed"]
+    assert committed == 8, f"committed={committed}; failures={failures}"
 
 
 def test_prune_can_run_without_matching_runtime_budget(tmp_path):

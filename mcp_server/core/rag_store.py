@@ -44,6 +44,7 @@ from typing import Collection, Optional
 from mcp_server.core import term_sim
 from mcp_server.core.config import config
 from mcp_server.core.exceptions import BlueTeamMCPError, MigrationError
+from mcp_server.core.sqlite_util import enable_wal
 from mcp_server.core.rerank import _sha256_file
 
 logger = logging.getLogger("blue_team_mcp.rag_store")
@@ -215,7 +216,7 @@ def _connect() -> sqlite3.Connection:
     inside ``asyncio.to_thread`` on an arbitrary worker thread.
     """
     conn = sqlite3.connect(_db_path(), timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL")
+    enable_wal(conn, budget_ms=30000)
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
@@ -392,7 +393,7 @@ async def replace_source_documents(source: str, docs: list[dict], *,
             # Explicit transaction control: the default isolation level would commit
             # the delete on its own and leave a failed replacement half-applied.
             conn.isolation_level = None
-            conn.execute("PRAGMA journal_mode=WAL")
+            enable_wal(conn, budget_ms=30000)
             conn.execute("PRAGMA synchronous=NORMAL")
             _ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
