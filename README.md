@@ -981,7 +981,7 @@ Reading the output:
   max-lambda regime is active in the horizon, not the chance an attack happens.
   `posterior_fallback=true` means the observed context fitted no regime and the prior was rolled
   forward; report that instead of quoting the numbers as fitted.
-- **A source forecast ranks observed-source candidates, not attribution.** `candidate_source_ip`
+- **A source forecast ranks observed-source candidates, not attribution.** `candidates.ip[].value`
   and `observed_source_country` are what the stored history suggests may be seen next; every
   response carries `attribution_status="not_established"`; never call a candidate the attacker.
   `model_score` is an uncalibrated ranking heuristic; only `transition_probability` is a smoothed
@@ -1395,7 +1395,7 @@ only, and reset when the server restarts.
 2. blueteam_threat_intel_aggregate(indicator="X")   # if intel missing from card
 ```
 
-### Workflow B: deep dive (forensic)
+### Workflow B: forensic investigation
 ```
 1. blueteam_wazuh_alert_summarize(srcip="X", since="7d")
 2. blueteam_attack_chain(srcip="X", since="7d")
