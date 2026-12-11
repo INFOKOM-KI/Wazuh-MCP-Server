@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from mcp_server.core.sqlite_util import enable_wal
+
 logger = logging.getLogger("blue_team_mcp.threat_intel.virustotal_quota")
 
 _SCHEMA_VERSION = "2"
@@ -120,7 +122,7 @@ class VirusTotalQuota:
         try:
             conn = sqlite3.connect(self._path, timeout=5.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA journal_mode=WAL")
+            enable_wal(conn)
             return conn
         except (sqlite3.Error, OSError) as exc:
             raise VirusTotalQuotaError(
@@ -338,6 +340,9 @@ class VirusTotalQuota:
             self._init_schema(conn)
             self._write_policy(conn, current, reset_arm=True, new_state=True)
             conn.execute("COMMIT")
+            # The file is published by rename, so set WAL here where nothing else holds
+            # a lock. close() checkpoints it into the main file, which makes the rename safe.
+            enable_wal(conn)
         except BaseException:
             try:
                 conn.execute("ROLLBACK")

@@ -43,6 +43,7 @@ from typing import Iterator, Optional
 from mcp_server.core.attacker_registry import ANALYST_SOURCES
 from mcp_server.core.config import config
 from mcp_server.core.exceptions import BlueTeamMCPError
+from mcp_server.core.sqlite_util import enable_wal
 from mcp_server.correlation.three_sum_core import compute_time_decay_weight
 
 logger = logging.getLogger("blue_team_mcp.memory_store")
@@ -193,8 +194,7 @@ def _connect() -> sqlite3.Connection:
     fresh = not os.path.exists(path)
     conn = sqlite3.connect(path, timeout=_LOCK_TIMEOUT)
     conn.row_factory = sqlite3.Row
-    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-        conn.execute("PRAGMA journal_mode=WAL")
+    enable_wal(conn, budget_ms=int(_LOCK_TIMEOUT * 1000))
     conn.execute("PRAGMA synchronous=NORMAL")
     _ensure_schema(conn, path)
     # Commit here as well: a read path that never writes would otherwise leave the
@@ -1019,11 +1019,10 @@ def _capture_connect() -> sqlite3.Connection:
     busy_ms = int(getattr(getattr(config, "memory", None), "memo_db_busy_ms", 250) or 250)
     conn = sqlite3.connect(path, timeout=max(1, busy_ms) / 1000.0)
     conn.row_factory = sqlite3.Row
-    # Timeout first: switching a live database to WAL takes a lock, and without a
-    # busy timeout that switch is the first thing to fail under concurrent writers.
+    # Timeout first: the WAL switch takes an EXCLUSIVE lock and is NOT covered by a
+    # busy timeout, so enable_wal retries it inside this budget.
     conn.execute(f"PRAGMA busy_timeout = {max(5000, busy_ms)}")
-    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-        conn.execute("PRAGMA journal_mode=WAL")
+    enable_wal(conn, budget_ms=max(5000, busy_ms))
     conn.execute("PRAGMA synchronous=NORMAL")
     _ensure_schema(conn, path)
     conn.commit()
