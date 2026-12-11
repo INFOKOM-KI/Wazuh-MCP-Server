@@ -131,6 +131,9 @@ class ThreatIntelConfig:
     crowdsec_base_url: str = "https://cti.api.crowdsec.net"
     # GreyNoise
     greynoise_base_url: str = "https://api.greynoise.io/v3/community"
+    # NetAPI compromised-check (no key; 30/min and 1,000/day per client IP)
+    netapi_base_url: str = "https://netapi.com/api-json/"
+    netapi_cache_ttl: int = 900
     # ThreatFox
     threatfox_api_key: str = ""
     threatfox_cache_ttl: int = 900
@@ -205,6 +208,8 @@ class ThreatIntelConfig:
             crowdsec_cache_ttl=int(os.environ.get("CROWDSEC_CACHE_TTL", "900")),
             crowdsec_base_url=os.environ.get("CROWDSEC_BASE_URL", "https://cti.api.crowdsec.net"),
             greynoise_base_url=os.environ.get("GREYNOISE_BASE_URL", "https://api.greynoise.io/v3/community"),
+            netapi_base_url=os.environ.get("NETAPI_BASE_URL", "https://netapi.com/api-json/"),
+            netapi_cache_ttl=int(os.environ.get("NETAPI_CACHE_TTL", "900")),
             threatfox_api_key=os.environ.get("THREATFOX_API_KEY", ""),
             threatfox_cache_ttl=int(os.environ.get("THREATFOX_CACHE_TTL", "900")),
             threatfox_base_url=os.environ.get("THREATFOX_BASE_URL", "https://threatfox-api.abuse.ch/api/v1/"),

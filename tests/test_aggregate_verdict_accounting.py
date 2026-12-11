@@ -159,6 +159,12 @@ def _render_markdown(results, monkeypatch) -> str:
                  "_greynoise_provider", "_abuseipdb_provider",
                  "_virustotal_provider"):
         monkeypatch.setattr(agg, name, one)
+
+    # NetAPI is not part of these fixtures: keep it out of the verdict counts.
+    async def netapi_skipped(*args, **kwargs):
+        return agg.TIProviderResult(provider="netapi", error="unsupported type",
+                                    error_kind="unsupported_type")
+    monkeypatch.setattr(agg, "_netapi_provider", netapi_skipped)
     monkeypatch.setattr(agg, "VIRUSTOTAL_API_KEY", "")
     params = agg.ThreatIntelAggregateInput(indicator="8.8.8.8")
     return asyncio.run(agg.blueteam_threat_intel_aggregate(params, None))

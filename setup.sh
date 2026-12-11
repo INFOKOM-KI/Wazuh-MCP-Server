@@ -651,6 +651,7 @@ config_template() {
 # export ARGUS_MIN_INTERVAL="30"          # seconds between Argus lookups (outbound rate limit)
 
 # GreyNoise Community: no API key needed; greynoise_ip_context works out of the box.
+# NetAPI: no API key needed; the aggregate checks IPv4 and domains (30/min, 1,000/day; CC BY 4.0).
 
 # MISP threat intelligence (optional, your own sharing instance, READ-ONLY key)
 # export MISP_URL="https://misp.example.go.id"     # no trailing slash
@@ -665,6 +666,7 @@ config_template() {
 
 # External API Base URLs (defaults shown; override for self-hosted mirrors or proxies)
 # export GREYNOISE_BASE_URL="https://api.greynoise.io/v3/community"
+# export NETAPI_BASE_URL="https://netapi.com/api-json/"
 # export CROWDSEC_BASE_URL="https://cti.api.crowdsec.net"
 # export THREATFOX_BASE_URL="https://threatfox-api.abuse.ch/api/v1/"
 # export OTX_BASE_URL="https://otx.alienvault.com"
@@ -1292,6 +1294,7 @@ export ARGUS_VERIFY_SSL="${ARGUS_VERIFY_SSL:-false}"
 export ARGUS_MIN_INTERVAL="${ARGUS_MIN_INTERVAL:-30}"
 # External API Base URLs
 export GREYNOISE_BASE_URL="${GREYNOISE_BASE_URL:-https://api.greynoise.io/v3/community}"
+export NETAPI_BASE_URL="${NETAPI_BASE_URL:-https://netapi.com/api-json/}"
 export CROWDSEC_BASE_URL="${CROWDSEC_BASE_URL:-https://cti.api.crowdsec.net}"
 export THREATFOX_BASE_URL="${THREATFOX_BASE_URL:-https://threatfox-api.abuse.ch/api/v1/}"
 export OTX_BASE_URL="${OTX_BASE_URL:-https://otx.alienvault.com}"

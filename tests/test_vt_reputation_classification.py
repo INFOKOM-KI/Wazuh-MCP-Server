@@ -100,7 +100,7 @@ def _stub(name, malicious=False):
 
 def _aggregate(monkeypatch):
     for name in ("_crowdsec_provider", "_threatfox_provider", "_otx_provider",
-                 "_greynoise_provider", "_abuseipdb_provider"):
+                 "_greynoise_provider", "_abuseipdb_provider", "_netapi_provider"):
         monkeypatch.setattr(agg, name, _stub(name.strip("_")))
     monkeypatch.setattr(agg, "VIRUSTOTAL_API_KEY", "test-key")
     params = agg.ThreatIntelAggregateInput(
