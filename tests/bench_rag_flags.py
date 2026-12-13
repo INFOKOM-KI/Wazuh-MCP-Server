@@ -20,6 +20,10 @@ Integrity rules enforced in code, from the plan:
   2. The all-off row is the baseline. The all-on row is a ceiling for context and is never
      used as a control by the gate evaluation in the report.
   3. A query with no label resolves to a recorded skip, never to an invented one.
+  4. Every quality figure comes from core/retrieval_metrics, so this file cannot hold a
+     second opinion about what Recall@k or MRR@10 means. MRR@10 is a mean over every
+     labelled query with a miss scoring 0; runs recorded before that module averaged
+     over hits only and their mrr@10 is not comparable.
 """
 from __future__ import annotations
 import argparse
@@ -36,6 +40,7 @@ os.environ.setdefault("WAZUH_INDEXER_URL", "https://indexer:9200")
 os.environ.setdefault("WAZUH_INDEXER_PASSWORD", "bench")
 
 from mcp_server.core import rag_store, rerank as rerank_mod
+from mcp_server.core import retrieval_metrics as rm
 from mcp_server.core.config import config
 from mcp_server.agents import fp_validator_graph as fpv  # noqa: F401  (invariant 4, via pytest)
 from mcp_server.tools import rag_kb
@@ -56,6 +61,11 @@ PINNED = {
     "rag_model": "BAAI/bge-small-en-v1.5",
     "rerank_model": "BAAI/bge-reranker-base",
 }
+
+# Bumped when a metric changes definition, so a stored run declares which one it was
+# measured under. mrr@10 moved in version 2: it is now a mean over every labelled query
+# with a miss scoring 0, not a mean over the queries that hit.
+METRICS_VERSION = 2
 
 # ASCII to vendor-width. The inverse of normalize_query, used to derive the paired variant
 # so the two members differ only in encoding.
@@ -282,21 +292,32 @@ def measure(query: str, label: dict) -> dict:
     rec["distinct_documents"] = len({m["id"] for m in matches})
     rec["children_consumed"] = sum(m["child_count"] or 0 for m in matches)
     rec["invariant_violations"] = check_invariants(rec)
+    # Ranked ids and label ids, so core/retrieval_metrics can score this record. A
+    # multi-label row is scored against every label, not just the first one found.
+    rec["retrieved_ids"] = [m["id"] for m in matches]
+    rec["relevant_ids"] = target_ids
     return rec
 
 
 # Metrics
+def _metrics(records: list[dict], ks: tuple[int, ...]) -> dict:
+    return rm.evaluate(({"retrieved": r.get("retrieved_ids") or [],
+                         "relevant": r.get("relevant_ids") or []} for r in records),
+                       ks=ks)
+
+
 def _recall(records: list[dict], k: int) -> float:
-    hit = sum(1 for r in records
-              if r["rank_of_target"] is not None and r["rank_of_target"] <= k)
-    return hit / len(records) if records else 0.0
+    return _metrics(records, (k,))[f"recall@{k}"]
 
 
 def _mrr(records: list[dict], cap: int = 10) -> float:
-    vals = [1.0 / r["rank_of_target"]
-            for r in records
-            if r["rank_of_target"] is not None and r["rank_of_target"] <= cap]
-    return statistics.fmean(vals) if records else 0.0
+    """MRR@cap over every query, a miss scoring 0.
+
+    Before this module landed the helper averaged 1/rank over the queries that hit,
+    which is reciprocal rank among successes, not MRR. The figure from the older runs
+    is higher for that reason and is not comparable to this one.
+    """
+    return _metrics(records, (cap,))[f"mrr@{cap}"]
 
 
 def _pct(vals: list[float], p: float) -> float:
@@ -308,10 +329,19 @@ def summarize(records: list[dict]) -> dict:
     live = [r for r in records if r.get("retrieval_status") in (None, "no_corpus")]
     lat_r = [r["rerank_latency_ms"] for r in live]
     lat_t = [r["total_latency_ms"] for r in live]
+    # One pass for the whole quality block. n_scored counts records with a usable
+    # retrieval status; n_evaluated counts the subset that actually carries a label, and
+    # the two differ whenever a query was labelled with nothing.
+    quality = _metrics(live, (1, 3, 10))
     out = {
         "n": len(records), "n_scored": len(live),
-        "recall@1": _recall(live, 1), "recall@3": _recall(live, 3),
-        "recall@10": _recall(live, 10), "mrr@10": _mrr(live),
+        "recall@1": quality["recall@1"], "recall@3": quality["recall@3"],
+        "recall@10": quality["recall@10"], "mrr@10": quality["mrr@10"],
+        "n_evaluated": quality["n_scored"],
+        "n_skipped_empty": quality["n_skipped_empty"],
+        "n_short_list": quality["n_short_list"],
+        "precision@10": quality["precision@10"],
+        "precision_returned@10": quality["precision_returned@10"],
         "parent_recall": (sum(1 for r in live if r["parent_retrieved"]) / len(live)
                           if live else 0.0),
         "child_attribution_rate": (sum(1 for r in live if r["child_attributed"]) / len(live)
@@ -471,6 +501,10 @@ def main() -> int:
         print(f"\n{run['label']}")
         print(f"  recall@1/3/10  : {s['recall@1']:.3f} / {s['recall@3']:.3f} / {s['recall@10']:.3f}")
         print(f"  mrr@10         : {s['mrr@10']:.3f}   parent recall: {s['parent_recall']:.3f}")
+        print(f"  precision@10   : {s['precision@10']:.3f} over k, "
+              f"{s['precision_returned@10']:.3f} over returned slots | "
+              f"short lists at k=10 {s['n_short_list@10']}/{s['n_evaluated']}, "
+              f"skipped (no label) {s['n_skipped_empty']}")
         print(f"  child attrib.  : {s['child_attribution_rate']:.3f}")
         print(f"  positions      : head n={s['n_head']} mrr={s['mrr@10_head']:.3f} | "
               f"middle n={s['n_middle']} mrr={s['mrr@10_middle']:.3f} | "
@@ -496,6 +530,8 @@ def main() -> int:
 
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps({
+            "metrics_version": METRICS_VERSION,
+            "metrics_source": "mcp_server.core.retrieval_metrics",
             "pinned": PINNED, "preflight": status,
             "runs": [{k: v for k, v in r.items() if k != "records"} for r in runs],
             "records": {r["label"]: r.get("records", []) for r in runs},

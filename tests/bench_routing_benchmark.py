@@ -41,6 +41,7 @@ os.environ.setdefault("WAZUH_INDEXER_PASSWORD", "bench")
 
 from tests import routing_dataset as ds
 
+from mcp_server.core import retrieval_metrics as rm
 from mcp_server.tools import register_all_tools
 from mcp_server.tools.prompt_router import _get_router
 
@@ -106,12 +107,22 @@ def main() -> int:
         })
 
     def _score(rows: list[dict]) -> dict:
+        # Scored by the shared module at the depth the router was asked for. Single-label
+        # rows count too: recall 1.0 beside precision 1/k shows how much noise shares the window.
+        k = args.top_k
+        metrics = rm.evaluate(
+            ({"retrieved": row["ranked"], "relevant": row["acceptable"]}
+             for row in rows), ks=(k,))
         return {
             "n": len(rows),
             "top1": sum(row["top1"] for row in rows),
             "hit": sum(row["hit"] for row in rows),
             "top1_rate": round(sum(row["top1"] for row in rows) / len(rows), 4) if rows else 0.0,
             "hit_rate": round(sum(row["hit"] for row in rows) / len(rows), 4) if rows else 0.0,
+            f"precision@{k}": round(metrics[f"precision@{k}"], 4),
+            f"precision_returned@{k}": round(metrics[f"precision_returned@{k}"], 4),
+            f"recall@{k}": round(metrics[f"recall@{k}"], 4),
+            "n_short_list": metrics["n_short_list"],
         }
 
     summary = {"overall": _score(outcomes)}
@@ -142,18 +153,21 @@ def main() -> int:
     print(f"low-conf threshold: fewer than {threshold} held-out records (dataset value)")
     print(f"tools indexed     : {len(router.tool_corpus)}")
     print()
-    print(f"{'scope':22} {'n':>4} {'top-1':>11} {'top-3':>11}")
-    print("-" * 52)
+    k = args.top_k
+    print(f"{'scope':22} {'n':>4} {'top-1':>11} {'top-3':>11} {f'prec@{k}':>9} {f'rec@{k}':>8}")
+    print("-" * 71)
     for key, cell in summary.items():
         print(f"{key:22} {cell['n']:>4} {cell['top1']:>4}/{cell['n']:<4} "
-              f"{cell['hit']:>4}/{cell['n']:<4}")
+              f"{cell['hit']:>4}/{cell['n']:<4} {cell[f'precision@{k}'] * 100:>8.0f}% "
+              f"{cell[f'recall@{k}'] * 100:>7.0f}%")
     print()
-    print(f"{'area':32} {'n':>4} {'top-1':>8} {'top-3':>8} {'held':>5}")
-    print("-" * 62)
+    print(f"{'area':32} {'n':>4} {'top-1':>8} {'top-3':>8} {f'prec@{k}':>8} {f'rec@{k}':>7} {'held':>5}")
+    print("-" * 80)
     for area, cell in by_intent.items():
         flag = "  [low-n]" if cell["low_confidence"] else ""
         print(f"{area:32} {cell['n']:>4} {cell['top1_rate'] * 100:>7.0f}% "
-              f"{cell['hit_rate'] * 100:>7.0f}% {cell['held_out_records']:>5}{flag}")
+              f"{cell['hit_rate'] * 100:>7.0f}% {cell[f'precision@{k}'] * 100:>7.0f}% "
+              f"{cell[f'recall@{k}'] * 100:>6.0f}% {cell['held_out_records']:>5}{flag}")
     print()
     print(f"latency BM25      : median {statistics.median(latencies):.0f} ms, "
           f"p95 {_pct(latencies, 0.95):.0f} ms (per prompt, router only, no rerank)")
@@ -190,6 +204,8 @@ def main() -> int:
 
     if args.json:
         payload = {
+            "metrics_version": 2,
+            "metrics_source": "mcp_server.core.retrieval_metrics",
             "dataset": info["file"],
             "dataset_version": info["version"],
             "dataset_digest": info["digest"],

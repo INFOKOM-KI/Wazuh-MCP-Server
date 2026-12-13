@@ -14,6 +14,11 @@ separate questions, because "it produced hits" is not evidence of value:
 It makes no claim about tool-call reduction: recall never skips a graph node, so
 that number can only come from production telemetry.
 
+Scope: these are contract checks on a subject-keyed store lookup, not retrieval-quality
+metrics. ``recall_subject`` takes no query and returns no rank order, so Precision@k and
+Recall@k do not apply and are not printed. A ranked score for memory needs
+``memory_engine.search_analysis``, which needs an embedder this checkout does not have.
+
 Run: python3 tests/bench_memory_recall.py
 """
 from __future__ import annotations
@@ -43,6 +48,23 @@ def load_rows() -> list[dict]:
     return rows
 
 
+def cross_subject_leaks(envelopes: list[dict], owner: dict[str, str]) -> list[dict]:
+    """Returned unit ids whose owner in the store is a different subject.
+
+    ``owner`` is built once from every row in the store after the replay, so replay
+    order cannot hide a leak: a subject visited last is checked against the same map as
+    one visited first. A returned id with no owner counts as a leak, because an envelope
+    nobody can attribute is worse than a known miss.
+    """
+    leaks = []
+    for envelope in envelopes:
+        for unit_id in envelope["unit_ids"]:
+            if owner.get(unit_id) != envelope["subject"]:
+                leaks.append({"subject": envelope["subject"], "unit_id": unit_id,
+                              "owner": owner.get(unit_id)})
+    return leaks
+
+
 def main() -> int:
     config.memory.enabled = True
     config.memory.db_path = os.path.join(tempfile.mkdtemp(), "bench.db")
@@ -51,36 +73,33 @@ def main() -> int:
     expected_hits = [row for row in rows if row["expect_prior"]]
     hits, wrong_verdict, false_hits = [], [], []
     context_chars: list[int] = []
-    reasons_by_subject: dict[str, set[str]] = {}
-    cross_subject_leaks = 0
+    envelopes: list[dict] = []
     tallies: dict[str, dict[str, int]] = {"decision": {}, "reason": {}}
 
     for row in rows:
         subject = memory_store.subject_for_srcip(row["srcip"])
         envelope = memory_store.recall_subject(subject)
         context_chars.append(len(json.dumps(envelope)))
+        # Question 2 is answered after the replay, against the whole store. Collecting
+        # what each subject was shown is enough here; the verdict waits for the map.
+        envelopes.append({"subject": subject, "unit_ids": sorted({
+            unit["unit_id"] for unit in envelope["decisions"] + envelope["recent_reasons"]})})
         if bool(envelope["decisions"]) != bool(row["expect_prior"]):
             (false_hits if not row["expect_prior"] else wrong_verdict).append(row)
         elif row["expect_prior"]:
             verdicts = {decision["verdict"] for decision in envelope["decisions"]}
             (hits if row["expect_verdict"] in verdicts else wrong_verdict).append(row)
 
-        # Question 2, the hard half: nothing from another subject may appear here.
-        seen_here = {reason["text"] for reason in envelope["recent_reasons"]}
-        for other_subject, texts in reasons_by_subject.items():
-            if other_subject != subject and seen_here & texts:
-                cross_subject_leaks += 1
-
         outcome = memory_store.record_decision(srcip=row["srcip"], verdict=row["verdict"],
-                                               notes=row["notes"])
+                                               notes=row["notes"], actor="analyst")
         for slot in ("decision", "reason"):
             value = str(outcome.get(slot))
             tallies[slot][value] = tallies[slot].get(value, 0) + 1
-        reasons_by_subject[subject] = seen_here | {
-            row["notes"]} if row["notes"] else seen_here
 
     stats = memory_store.memory_stats()
     units, _ = _all_units()
+    leaks = cross_subject_leaks(envelopes, {unit["unit_id"]: unit["subject"]
+                                           for unit in units})
     decisions = sum(1 for unit in units if unit["kind"] == "decision")
     reasons = sum(1 for unit in units if unit["kind"] == "reason")
     other = len(units) - decisions - reasons
@@ -99,10 +118,15 @@ def main() -> int:
         if memory_store.recall_subject(memory_store.subject_for_srcip(row["srcip"]))["recent_reasons"])
 
     print(f"fixture rows            : {len(rows)} ({len(expected_hits)} with a prior decision)")
+    print("scope                   : subject-keyed lookup contract, not ranked retrieval"
+          " - no Precision@k/Recall@k by design")
     print(f"1. expected facts found : {len(hits)}/{len(expected_hits)}"
           f"  wrong verdict: {len(wrong_verdict)}")
-    print(f"2. unrelated retrievals : {len(false_hits) + cross_subject_leaks}"
-          f"  (unexpected hits: {len(false_hits)}, cross-subject: {cross_subject_leaks})")
+    print(f"2. unrelated retrievals : {len(false_hits) + len(leaks)}"
+          f"  (unexpected hits: {len(false_hits)}, cross-subject: {len(leaks)})")
+    for leak in leaks[:5]:
+        print(f"   leak: {leak['subject']} was shown {leak['unit_id']}"
+              f" owned by {leak['owner']}")
     print(f"3. accounting           : {len(rows)} retain events -> {len(units)} rows")
     print(f"   decision outcomes    : {tallies['decision']}")
     print(f"   reason outcomes      : {tallies['reason']}")
@@ -116,7 +140,7 @@ def main() -> int:
     print(f"6. retention sweep      : {retention['status']}, pruned {retention['pruned']},"
           f" merged {retention['merged']}")
 
-    failures = len(wrong_verdict) + len(false_hits) + cross_subject_leaks
+    failures = len(wrong_verdict) + len(false_hits) + len(leaks)
     if retention["pruned"] or retention["merged"]:
         print("FAIL: a fresh fixture should need no retention work")
         return 1
